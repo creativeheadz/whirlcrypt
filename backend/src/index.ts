@@ -20,7 +20,6 @@ import {
   rateLimitMiddleware,
   uploadRateLimitMiddleware,
   securityHeaders,
-  sanitizeInput,
   handleCSPViolation
 } from './middleware/security';
 
@@ -80,9 +79,11 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-// Body parsing
-app.use(express.json({ limit: '1mb' }));
-app.use(sanitizeInput);
+// Body parsing (accept standard JSON plus browser CSP violation reports)
+app.use(express.json({
+  limit: '1mb',
+  type: ['application/json', 'application/*+json', 'application/csp-report', 'application/reports+json']
+}));
 
 // Load OpenAPI spec (parsed once at boot; the file is ours, not user input)
 const swaggerDocument = parseYaml(readFileSync(join(__dirname, '../../docs/openapi.yaml'), 'utf8'));
@@ -136,9 +137,6 @@ app.use('/api/admin/auth', adminAuthRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/security', securityRouter); // Now only /api/security/csp-report; public dashboard retired
 
-// Serve static files (error pages, etc.)
-app.use(express.static(join(__dirname, '../public')));
-
 // Serve static frontend files in production
 if (config.nodeEnv === 'production') {
   const frontendPath = join(__dirname, '../../frontend/dist');
@@ -146,17 +144,16 @@ if (config.nodeEnv === 'production') {
   // Serve index.html for all non-API routes (SPA routing) with CSP nonce injection
   // NOTE: Express 5 (path-to-regexp v8) spells the wildcard /{*splat}; bare '*' throws at boot.
   app.get('/{*splat}', cspMiddleware, (req, res) => {
-    // Skip API routes
+    // Skip API routes — return JSON 404 rather than SPA HTML
     if (req.path.startsWith('/api/')) {
-      return res.status(404).sendFile(join(__dirname, '../public/404.html'));
+      return res.status(404).json({ error: 'Not found' });
     }
 
     // Inject CSP nonce into HTML and remove conflicting CSP meta tag
-    const fs = require('fs');
     const indexPath = join(frontendPath, 'index.html');
 
     try {
-      let html = fs.readFileSync(indexPath, 'utf8');
+      let html = readFileSync(indexPath, 'utf8');
       const nonce = res.locals.cspNonce;
 
       if (nonce) {
@@ -175,6 +172,11 @@ if (config.nodeEnv === 'production') {
       res.status(500).send('Internal Server Error');
     }
   });
+
+  // Non-GET API 404s in production (e.g. POST /api/nonexistent)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
 } else {
   // 404 handler for development (frontend served separately). No mount path:
   // matches everything not handled above on Express 4 and 5 alike.
@@ -185,12 +187,10 @@ if (config.nodeEnv === 'production') {
 app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
   log.error('Unhandled error:', err);
 
-  // Check if request accepts HTML
-  if (req.accepts('html')) {
-    return res.status(500).sendFile(join(__dirname, '../public/500.html'));
+  if (res.headersSent) {
+    return next(err);
   }
 
-  // API requests get JSON response
   res.status(500).json({ error: 'Internal server error' });
 });
 

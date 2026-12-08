@@ -4,6 +4,7 @@ import { buildRetentionUpdate } from '../config/retentionUpdate';
 import { getFileManager } from '../services/fileManagerService';
 import { requireAuth, logAction, withAuth, AuthenticatedRequest } from '../auth/middleware';
 import { certificateMonitoringJob } from '../jobs/certificateMonitoring';
+import { isValidDomain } from '../services/CertificateTransparencyMonitor';
 import { AttackLogger } from '../services/AttackLogger';
 import { BanManager } from '../services/BanManager';
 
@@ -67,22 +68,17 @@ router.get('/security-summary', requireAuth, logAction('VIEW_SECURITY'), withAut
   try {
     const attackLogger = new AttackLogger();
     const banManager = new BanManager();
-    const [stats, walls] = await Promise.all([
-      attackLogger.getAttackStats(),
-      banManager.getWallOfShame(),
+    const [summary, bans] = await Promise.all([
+      attackLogger.getSummaryCounts(),
+      banManager.getBanCounts(),
     ]);
 
-    const top = stats.topCategories[0];
     res.json({
-      attacksLast24h: stats.attacksToday,
-      totalAttacks: stats.totalAttacks,
-      uniqueIPs: stats.uniqueIPs,
-      topCategory: top ? { name: top.category, count: top.count } : null,
-      bans: {
-        permanent: walls.permanentBans.length,
-        temporary: walls.temporaryBans.length,
-        total: walls.permanentBans.length + walls.temporaryBans.length,
-      },
+      attacksLast24h: summary.attacksLast24h,
+      totalAttacks: summary.totalAttacks,
+      uniqueIPs: summary.uniqueIPs,
+      topCategory: summary.topCategory,
+      bans,
     });
   } catch (error) {
     log.error('Security summary error:', error);
@@ -158,7 +154,7 @@ router.put('/config', requireAuth, logAction('UPDATE_CONFIG'), withAuth((req: Au
  */
 router.get('/ct-monitor/status', requireAuth, logAction('VIEW_CT_MONITOR'), withAuth(async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const stats = certificateMonitoringJob.getStatistics();
+    const { monitoredDomainList, ...stats } = certificateMonitoringJob.getStatistics();
 
     res.json({
       success: true,
@@ -166,7 +162,7 @@ router.get('/ct-monitor/status', requireAuth, logAction('VIEW_CT_MONITOR'), with
         enabled: process.env.CT_MONITOR_ENABLED !== 'false',
         ...stats,
         schedule: process.env.CT_MONITOR_SCHEDULE || '0 */6 * * *',
-        monitoredDomains: process.env.CT_MONITOR_DOMAINS?.split(',').map(d => d.trim()) || []
+        monitoredDomains: monitoredDomainList
       }
     });
 
@@ -208,15 +204,16 @@ router.post('/ct-monitor/domains', requireAuth, logAction('ADD_CT_DOMAIN'), with
   try {
     const { domain } = req.body;
 
-    if (!domain || typeof domain !== 'string') {
-      return res.status(400).json({ error: 'Domain is required' });
+    if (!isValidDomain(domain)) {
+      return res.status(400).json({ error: 'A valid domain hostname is required' });
     }
 
-    certificateMonitoringJob.addDomain(domain);
+    const normalized = domain.trim().toLowerCase();
+    certificateMonitoringJob.addDomain(normalized);
 
     res.json({
       success: true,
-      message: `Domain ${domain} added to CT monitoring`
+      message: `Domain ${normalized} added to CT monitoring`
     });
 
   } catch (error) {

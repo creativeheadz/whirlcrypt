@@ -89,34 +89,22 @@ export class CertificateMonitoringJob {
   }
 
   /**
-   * Get domains to monitor from environment/config
+   * Get domains to monitor from environment/config. Only monitors domains
+   * explicitly configured via CT_MONITOR_DOMAINS or DOMAIN (never probes an
+   * unrelated hardcoded placeholder domain).
    */
   private getMonitoredDomains(): string[] {
-    // Get domains from environment variable
     const envDomains = process.env.CT_MONITOR_DOMAINS;
     if (envDomains) {
-      return envDomains.split(',').map(d => d.trim()).filter(d => d.length > 0);
+      return [...new Set(envDomains.split(',').map(d => d.trim()).filter(d => d.length > 0))];
     }
 
-    // Fallback to common domain patterns
-    const domains: string[] = [];
-    
-    // Add primary domain if configured
-    if (process.env.DOMAIN) {
-      domains.push(process.env.DOMAIN);
+    const baseDomain = process.env.DOMAIN?.trim();
+    if (!baseDomain) {
+      return [];
     }
 
-    // Add common subdomains
-    const baseDomain = process.env.DOMAIN || 'whirlcrypt.com';
-    domains.push(
-      baseDomain,
-      `www.${baseDomain}`,
-      `api.${baseDomain}`,
-      `admin.${baseDomain}`,
-      `app.${baseDomain}`
-    );
-
-    return [...new Set(domains)]; // Remove duplicates
+    return [...new Set([baseDomain, `www.${baseDomain}`])];
   }
 
   /**
@@ -157,6 +145,13 @@ export class CertificateMonitoringJob {
    */
   removeDomain(domain: string): void {
     this.monitor.removeDomain(domain);
+  }
+
+  /**
+   * List currently monitored domains
+   */
+  getMonitoredDomainsList(): string[] {
+    return this.monitor.getMonitoredDomains();
   }
 
   /**

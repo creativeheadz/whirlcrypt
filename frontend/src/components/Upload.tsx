@@ -7,7 +7,7 @@ import JSZip from 'jszip'
 import axios from 'axios'
 import { useToast } from '../contexts/ToastContext'
 import { DEFAULT_LIMITS, resolveServerLimits, ServerLimits } from '../utils/limits'
-import { mapUploadError, readErrorMessage, shouldWarnFolderMemory } from '../utils/transfer'
+import { createMultipartUploadStream, mapUploadError, readErrorMessage, shouldWarnFolderMemory } from '../utils/transfer'
 import { copyTextToClipboard } from '../utils/clipboard'
 
 type UploadPhase = 'idle' | 'compressing' | 'encrypting' | 'awaiting-server' | 'done'
@@ -105,7 +105,7 @@ const UploadPage: React.FC = () => {
       setState(prev => ({
         ...prev,
         limits,
-        retentionHours: Math.min(prev.retentionHours, limits.maxRetentionHours),
+        retentionHours: Math.min(limits.defaultRetentionHours, limits.maxRetentionHours),
       }))
     }).catch(() => {})
     return () => { cancelled = true }
@@ -132,8 +132,8 @@ const UploadPage: React.FC = () => {
         return
       }
       const isFolder = acceptedFiles.some(f => f.webkitRelativePath)
-      if (isFolder) {
-        const folderName = extractFolderName(acceptedFiles)
+      if (isFolder || acceptedFiles.length > 1) {
+        const folderName = isFolder ? extractFolderName(acceptedFiles) : 'selected-files'
         setState(prev => ({ ...prev, files: acceptedFiles, file: null, isFolder: true, folderName, error: null, shareUrl: null }))
       } else {
         setState(prev => ({ ...prev, file: acceptedFiles[0], files: null, isFolder: false, folderName: null, error: null, shareUrl: null }))
@@ -253,47 +253,35 @@ const UploadPage: React.FC = () => {
       let response: { id: string; downloadUrl: string; expiresAt: string }
 
       if (supportsRequestStreams) {
-        // Streaming path: pipe encryption straight into the request body.
-        // RAM stays at ~one record (64 KB) regardless of file size.
-        const boundary = '----WhirlcryptBoundary' + Math.random().toString(36).slice(2)
-        const encoder = new TextEncoder()
+        // Streaming path: pull-based ReadableStream applies real backpressure so
+        // RAM stays at ~one record (64 KB) and cancellation stops encryption immediately.
+        const boundary = '----WhirlcryptBoundary' + ClientCrypto.toBase64Url(ClientCrypto.generateRandomBytes(12))
+        const fields: Array<[string, string]> = [
+          ['retentionHours', String(state.retentionHours)],
+        ]
+        if (state.burnAfterRead) {
+          fields.push(['maxDownloads', '1'])
+        }
+        if (state.allowedIps.trim()) {
+          fields.push(['allowedIps', state.allowedIps.trim()])
+        }
 
-        const body = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            try {
-              controller.enqueue(encoder.encode(
-                `--${boundary}\r\nContent-Disposition: form-data; name="retentionHours"\r\n\r\n${state.retentionHours}\r\n`
-              ))
-              if (state.burnAfterRead) {
-                controller.enqueue(encoder.encode(
-                  `--${boundary}\r\nContent-Disposition: form-data; name="maxDownloads"\r\n\r\n1\r\n`
-                ))
-              }
-              if (state.allowedIps.trim()) {
-                controller.enqueue(encoder.encode(
-                  `--${boundary}\r\nContent-Disposition: form-data; name="allowedIps"\r\n\r\n${state.allowedIps.trim()}\r\n`
-                ))
-              }
-              controller.enqueue(encoder.encode(
-                `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${opaqueUploadName}"\r\nContent-Type: application/octet-stream\r\n\r\n`
-              ))
-              for await (const chunk of ClientCrypto.encryptFileStream(
-                fileToUpload, envelopeMetadata, key, salt, 65536,
-                (progress) => setState(prev => ({ ...prev, progress: 30 + (progress * 0.65) }))
-              )) {
-                controller.enqueue(chunk)
-              }
-              controller.enqueue(encoder.encode(`\r\n--${boundary}--\r\n`))
-              controller.close()
-              // Encryption + body queueing complete; the network may still be
-              // pushing bytes and the server is processing them. Switch to an
-              // indeterminate phase so the UI stops looking frozen at 95%.
-              setState(prev => ({ ...prev, phase: 'awaiting-server' }))
-            } catch (e) {
-              controller.error(e)
-            }
-          },
-        })
+        const encryptedChunks = ClientCrypto.encryptFileStream(
+          fileToUpload,
+          envelopeMetadata,
+          key,
+          salt,
+          65536,
+          (progress) => setState(prev => ({ ...prev, progress: 30 + (progress * 0.65) }))
+        )
+
+        const body = createMultipartUploadStream(
+          fields,
+          encryptedChunks,
+          opaqueUploadName,
+          boundary,
+          () => setState(prev => ({ ...prev, phase: 'awaiting-server' }))
+        )
 
         const uploadResponse = await fetch('/api/upload', {
           method: 'POST',
@@ -425,13 +413,18 @@ const UploadPage: React.FC = () => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
   }
 
-  const retentionOptions = [
+  const baseRetentionOptions = [
     { value: 1, label: '1 hour' },
     { value: 6, label: '6 hours' },
     { value: 24, label: '24 hours' },
     { value: 72, label: '3 days' },
     { value: 168, label: '7 days' },
   ].filter(opt => opt.value <= state.limits.maxRetentionHours)
+
+  const retentionOptions = baseRetentionOptions.some(opt => opt.value === state.retentionHours)
+    ? baseRetentionOptions
+    : [...baseRetentionOptions, { value: state.retentionHours, label: `${state.retentionHours} hour${state.retentionHours === 1 ? '' : 's'}` }]
+        .sort((a, b) => a.value - b.value)
 
   const hasSelection = !!(state.file || state.files)
 
@@ -782,7 +775,7 @@ const UploadPage: React.FC = () => {
                     />
                     <button
                       onClick={handleCopyLink}
-                      className={`btn ${copied ? 'btn-secondary' : 'btn-secondary'}`}
+                      className="btn btn-secondary"
                       style={copied ? { color: 'var(--green)', borderColor: 'var(--green)' } : undefined}
                     >
                       <Copy className="h-3.5 w-3.5" /> {copied ? 'Copied' : 'Copy'}

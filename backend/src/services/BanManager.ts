@@ -211,6 +211,30 @@ export class BanManager {
   }
 
   /**
+   * Exact active ban counts (untruncated). Used by /api/admin/security-summary
+   * instead of getWallOfShame() which caps rows with LIMIT 50 / LIMIT 20.
+   */
+  async getBanCounts(): Promise<{ permanent: number; temporary: number; total: number }> {
+    const query = `
+      SELECT
+        COUNT(*) FILTER (WHERE ban_type = 'permanent' AND is_active = true) AS permanent,
+        COUNT(*) FILTER (WHERE ban_type = 'temporary' AND is_active = true AND expires_at > NOW()) AS temporary
+      FROM banned_ips
+    `;
+
+    try {
+      const result = await this.pool.query(query);
+      const row = result.rows[0] || {};
+      const permanent = parseInt(row.permanent || '0', 10);
+      const temporary = parseInt(row.temporary || '0', 10);
+      return { permanent, temporary, total: permanent + temporary };
+    } catch (error) {
+      log.error('Error getting ban counts:', error);
+      return { permanent: 0, temporary: 0, total: 0 };
+    }
+  }
+
+  /**
    * Get Wall of Shame entries for public display
    */
   async getWallOfShame(): Promise<{

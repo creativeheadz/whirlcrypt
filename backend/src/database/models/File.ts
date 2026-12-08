@@ -29,6 +29,8 @@ export interface DownloadLogData {
   errorMessage?: string;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export class FileRepository {
   private pool: Pool;
 
@@ -36,7 +38,36 @@ export class FileRepository {
     this.pool = DatabaseConnection.getPool();
   }
 
-  async create(data: CreateFileData): Promise<FileMetadata> {
+  async create(data: CreateFileData & { id?: string }): Promise<FileMetadata> {
+    if (data.id) {
+      const query = `
+        INSERT INTO files (
+          id, filename, original_size, encrypted_size, content_type,
+          storage_path, storage_provider, expires_at, max_downloads, encrypted_metadata,
+          allowed_ips
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        RETURNING *
+      `;
+
+      const values = [
+        data.id,
+        data.filename,
+        data.originalSize,
+        data.encryptedSize,
+        data.contentType,
+        data.storagePath,
+        data.storageProvider,
+        data.expiresAt,
+        data.maxDownloads,
+        data.encryptedMetadata,
+        data.allowedIps && data.allowedIps.length > 0 ? data.allowedIps : null
+      ];
+
+      const result = await this.pool.query(query, values);
+      return this.mapRowToFileMetadata(result.rows[0]);
+    }
+
     const query = `
       INSERT INTO files (
         filename, original_size, encrypted_size, content_type,
@@ -65,6 +96,9 @@ export class FileRepository {
   }
 
   async findById(id: string): Promise<FileMetadata | null> {
+    if (!UUID_RE.test(id)) {
+      return null;
+    }
     const query = 'SELECT * FROM files WHERE id = $1';
     const result = await this.pool.query(query, [id]);
     
@@ -76,6 +110,9 @@ export class FileRepository {
   }
 
   async findActiveById(id: string): Promise<FileMetadata | null> {
+    if (!UUID_RE.test(id)) {
+      return null;
+    }
     const query = 'SELECT * FROM active_files WHERE id = $1';
     const result = await this.pool.query(query, [id]);
     
@@ -87,6 +124,9 @@ export class FileRepository {
   }
 
   async isFileAvailable(id: string): Promise<boolean> {
+    if (!UUID_RE.test(id)) {
+      return false;
+    }
     const query = `
       SELECT 1 FROM active_files 
       WHERE id = $1 AND is_expired = FALSE
@@ -142,7 +182,39 @@ export class FileRepository {
     return this.mapRowToFileMetadata(result.rows[0]);
   }
 
+  /**
+   * Atomically claim one download slot. Enforces active status, expiry, and
+   * max_downloads in a single UPDATE so concurrent downloads cannot bypass
+   * burn-after-reading (max_downloads = 1). Returns the updated row, or null
+   * if the file is unavailable or exhausted.
+   */
+  async claimDownload(id: string): Promise<FileMetadata | null> {
+    if (!UUID_RE.test(id)) {
+      return null;
+    }
+    const query = `
+      UPDATE files
+      SET download_count = download_count + 1
+      WHERE id = $1
+        AND is_active = TRUE
+        AND expires_at > NOW()
+        AND (max_downloads IS NULL OR download_count < max_downloads)
+      RETURNING *
+    `;
+
+    const result = await this.pool.query(query, [id]);
+
+    if (result.rows.length === 0) {
+      return null;
+    }
+
+    return this.mapRowToFileMetadata(result.rows[0]);
+  }
+
   async incrementDownloadCount(id: string): Promise<FileMetadata | null> {
+    if (!UUID_RE.test(id)) {
+      return null;
+    }
     const query = `
       UPDATE files 
       SET download_count = download_count + 1
@@ -189,8 +261,16 @@ export class FileRepository {
     const query = `
       SELECT 
         COUNT(*) as total_files,
-        COUNT(*) FILTER (WHERE is_active = TRUE) as active_files,
-        COUNT(*) FILTER (WHERE is_active = FALSE) as expired_files,
+        COUNT(*) FILTER (
+          WHERE is_active = TRUE
+            AND expires_at > NOW()
+            AND (max_downloads IS NULL OR download_count < max_downloads)
+        ) as active_files,
+        COUNT(*) FILTER (
+          WHERE is_active = FALSE
+            OR expires_at <= NOW()
+            OR (max_downloads IS NOT NULL AND download_count >= max_downloads)
+        ) as expired_files,
         COALESCE(SUM(encrypted_size) FILTER (WHERE is_active = TRUE), 0) as total_size,
         COALESCE(SUM(download_count), 0) as total_downloads
       FROM files

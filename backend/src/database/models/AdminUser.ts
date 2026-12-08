@@ -33,7 +33,7 @@ export interface UpdateAdminUserData {
   mfaEnabled?: boolean;
   isActive?: boolean;
   failedLoginAttempts?: number;
-  lockedUntil?: Date;
+  lockedUntil?: Date | null;
   lastLogin?: Date;
 }
 
@@ -279,12 +279,24 @@ export class AdminSessionRepository {
   }
 
   async createSession(data: {
+    id?: string;
     userId: string;
     tokenHash: string;
     ipAddress?: string;
     userAgent?: string;
     expiresAt: Date;
   }): Promise<AdminSession> {
+    if (data.id) {
+      const query = `
+        INSERT INTO admin_sessions (id, user_id, token_hash, ip_address, user_agent, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING *
+      `;
+      const values = [data.id, data.userId, data.tokenHash, data.ipAddress, data.userAgent, data.expiresAt];
+      const result = await this.pool.query(query, values);
+      return this.mapRowToSession(result.rows[0]);
+    }
+
     const query = `
       INSERT INTO admin_sessions (user_id, token_hash, ip_address, user_agent, expires_at)
       VALUES ($1, $2, $3, $4, $5)
@@ -293,6 +305,17 @@ export class AdminSessionRepository {
 
     const values = [data.userId, data.tokenHash, data.ipAddress, data.userAgent, data.expiresAt];
     const result = await this.pool.query(query, values);
+    return this.mapRowToSession(result.rows[0]);
+  }
+
+  async findById(sessionId: string): Promise<AdminSession | null> {
+    const query = 'SELECT * FROM admin_sessions WHERE id = $1 AND expires_at > NOW()';
+    const result = await this.pool.query(query, [sessionId]);
+
+    if (result.rows.length === 0) {
+      return null;
+    }
+
     return this.mapRowToSession(result.rows[0]);
   }
 
@@ -307,9 +330,35 @@ export class AdminSessionRepository {
     return this.mapRowToSession(result.rows[0]);
   }
 
+  async rotateSessionToken(
+    sessionId: string,
+    tokenHash: string,
+    expiresAt: Date
+  ): Promise<AdminSession | null> {
+    const query = `
+      UPDATE admin_sessions
+      SET token_hash = $1, expires_at = $2
+      WHERE id = $3 AND expires_at > NOW()
+      RETURNING *
+    `;
+    const result = await this.pool.query(query, [tokenHash, expiresAt, sessionId]);
+
+    if (result.rows.length === 0) {
+      return null;
+    }
+
+    return this.mapRowToSession(result.rows[0]);
+  }
+
   async deleteSession(tokenHash: string): Promise<boolean> {
     const query = 'DELETE FROM admin_sessions WHERE token_hash = $1';
     const result = await this.pool.query(query, [tokenHash]);
+    return (result.rowCount || 0) > 0;
+  }
+
+  async deleteSessionById(sessionId: string): Promise<boolean> {
+    const query = 'DELETE FROM admin_sessions WHERE id = $1';
+    const result = await this.pool.query(query, [sessionId]);
     return (result.rowCount || 0) > 0;
   }
 

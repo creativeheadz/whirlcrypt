@@ -131,6 +131,56 @@ export class AttackLogger {
   }
 
   /**
+   * Lean aggregate summary counts for /api/admin/security-summary using a true
+   * rolling 24-hour window (instead of calendar-day DATE(timestamp) = CURRENT_DATE)
+   * without fetching full recent-attack rows.
+   */
+  async getSummaryCounts(): Promise<{
+    attacksLast24h: number;
+    totalAttacks: number;
+    uniqueIPs: number;
+    topCategory: { name: string; count: number } | null;
+  }> {
+    try {
+      const [totalsResult, topCategoryResult] = await Promise.all([
+        this.pool.query(`
+          SELECT
+            COUNT(*) AS total_attacks,
+            COUNT(*) FILTER (WHERE timestamp > NOW() - INTERVAL '24 hours') AS attacks_last_24h,
+            COUNT(DISTINCT ip) AS unique_ips
+          FROM attack_logs
+        `),
+        this.pool.query(`
+          SELECT category, COUNT(*) AS count
+          FROM attack_logs
+          GROUP BY category
+          ORDER BY count DESC
+          LIMIT 1
+        `),
+      ]);
+
+      const totals = totalsResult.rows[0] || {};
+      const topRow = topCategoryResult.rows[0];
+      return {
+        attacksLast24h: parseInt(totals.attacks_last_24h || '0', 10),
+        totalAttacks: parseInt(totals.total_attacks || '0', 10),
+        uniqueIPs: parseInt(totals.unique_ips || '0', 10),
+        topCategory: topRow
+          ? { name: topRow.category, count: parseInt(topRow.count, 10) }
+          : null,
+      };
+    } catch (error) {
+      log.error('Error getting attack summary counts:', error);
+      return {
+        attacksLast24h: 0,
+        totalAttacks: 0,
+        uniqueIPs: 0,
+        topCategory: null,
+      };
+    }
+  }
+
+  /**
    * Get comprehensive attack statistics
    */
   async getAttackStats(): Promise<AttackStats> {

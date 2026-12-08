@@ -134,7 +134,7 @@ router.post('/login', loginRateLimit, async (req: Request, res: Response) => {
     // Reset failed attempts on successful password verification
     await userRepo.updateUser(user.id, {
       failedLoginAttempts: 0,
-      lockedUntil: undefined
+      lockedUntil: null
     });
 
     // Check if MFA is enabled
@@ -165,8 +165,9 @@ router.post('/login', loginRateLimit, async (req: Request, res: Response) => {
       const tokenHash = JWTManager.generateTokenHash(token);
       const expiresAt = JWTManager.getTokenExpiration();
 
-      // Create session
+      // Create session with the same ID embedded in the JWT
       await sessionRepo.createSession({
+        id: sessionId,
         userId: user.id,
         tokenHash,
         ipAddress: getClientIP(req),
@@ -290,8 +291,9 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
     const tokenHash = JWTManager.generateTokenHash(token);
     const expiresAt = JWTManager.getTokenExpiration();
 
-    // Create session
+    // Create session with the same ID embedded in the JWT
     await sessionRepo.createSession({
+      id: sessionId,
       userId: user.id,
       tokenHash,
       ipAddress: getClientIP(req),
@@ -340,10 +342,13 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
  */
 router.post('/logout', requireAuth, logAction('LOGOUT'), withAuth(async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const token = JWTManager.extractTokenFromHeader(req.headers.authorization);
-    if (token) {
-      const tokenHash = JWTManager.generateTokenHash(token);
-      await sessionRepo.deleteSession(tokenHash);
+    const deleted = await sessionRepo.deleteSessionById(req.admin.sessionId);
+    if (!deleted) {
+      const token = JWTManager.extractTokenFromHeader(req.headers.authorization);
+      if (token) {
+        const tokenHash = JWTManager.generateTokenHash(token);
+        await sessionRepo.deleteSession(tokenHash);
+      }
     }
 
     return res.json({
@@ -426,9 +431,22 @@ router.post('/refresh', requireAuth, withAuth(async (req: AuthenticatedRequest, 
       });
     }
 
-    // Generate new token
+    // Generate new token and update the session record so requireAuth accepts it
     const newToken = JWTManager.generateToken(user, req.admin.sessionId);
+    const newTokenHash = JWTManager.generateTokenHash(newToken);
     const expiresAt = JWTManager.getTokenExpiration();
+
+    const updated = await sessionRepo.rotateSessionToken(
+      req.admin.sessionId,
+      newTokenHash,
+      expiresAt
+    );
+    if (!updated) {
+      return res.status(401).json({
+        error: 'Authentication failed',
+        message: 'Session not found or expired'
+      });
+    }
 
     return res.json({
       token: newToken,

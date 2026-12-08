@@ -56,38 +56,50 @@ export class FileManagerV2 {
       }
     );
 
-    // Encrypt sensitive metadata following Wormhole's approach
-    const metadataToEncrypt: FileMetadataToEncrypt = {
-      originalFilename: filename,
-      contentType,
-      uploadTimestamp: new Date(),
-      uploaderIP,
-      userAgent,
-      fileSize: encryptedData.length,
-      retentionHours
-    };
+    // Create database record with encrypted metadata using the same fileId so
+    // storage paths, upload logs, and download URLs all correlate. If metadata
+    // encryption or the DB insert fails, remove the already-written blob so it
+    // is never orphaned on disk.
+    try {
+      const metadataToEncrypt: FileMetadataToEncrypt = {
+        originalFilename: filename,
+        contentType,
+        uploadTimestamp: new Date(),
+        uploaderIP,
+        userAgent,
+        fileSize: encryptedData.length,
+        retentionHours
+      };
 
-    const encryptedMetadata = MetadataEncryption.encryptMetadata(metadataToEncrypt);
-    const serializedMetadata = MetadataEncryption.serializeEncryptedMetadata(encryptedMetadata);
+      const encryptedMetadata = MetadataEncryption.encryptMetadata(metadataToEncrypt);
+      const serializedMetadata = MetadataEncryption.serializeEncryptedMetadata(encryptedMetadata);
 
-    // Create database record with encrypted metadata
-    const createData: CreateFileData = {
-      filename: `encrypted_${fileId}`, // Don't store original filename in plaintext
-      originalSize: encryptedData.length,
-      encryptedSize: encryptedData.length,
-      contentType: 'application/octet-stream', // Don't store original content type
-      storagePath,
-      storageProvider: config.storage.provider,
-      expiresAt,
-      maxDownloads,
-      encryptedMetadata: serializedMetadata, // Store encrypted metadata
-      allowedIps
-    };
+      const createData: CreateFileData & { id: string } = {
+        id: fileId,
+        filename: `encrypted_${fileId}`, // Don't store original filename in plaintext
+        originalSize: encryptedData.length,
+        encryptedSize: encryptedData.length,
+        contentType: 'application/octet-stream', // Don't store original content type
+        storagePath,
+        storageProvider: config.storage.provider,
+        expiresAt,
+        maxDownloads,
+        encryptedMetadata: serializedMetadata, // Store encrypted metadata
+        allowedIps
+      };
 
-    const fileMetadata = await this.fileRepository.create(createData);
+      const fileMetadata = await this.fileRepository.create(createData);
 
-    log.info(`File stored: ${fileId} (encrypted metadata) - expires ${expiresAt.toISOString()}`);
-    return fileMetadata;
+      log.info(`File stored: ${fileMetadata.id} (encrypted metadata) - expires ${expiresAt.toISOString()}`);
+      return fileMetadata;
+    } catch (error) {
+      try {
+        await this.storageManager.delete(storagePath);
+      } catch (cleanupError) {
+        log.warn(`Failed to roll back stored blob ${storagePath}:`, cleanupError);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -121,36 +133,46 @@ export class FileManagerV2 {
       }
     );
 
-    const metadataToEncrypt: FileMetadataToEncrypt = {
-      originalFilename: filename,
-      contentType,
-      uploadTimestamp: new Date(),
-      uploaderIP,
-      userAgent,
-      fileSize,
-      retentionHours
-    };
+    try {
+      const metadataToEncrypt: FileMetadataToEncrypt = {
+        originalFilename: filename,
+        contentType,
+        uploadTimestamp: new Date(),
+        uploaderIP,
+        userAgent,
+        fileSize,
+        retentionHours
+      };
 
-    const encryptedMetadata = MetadataEncryption.encryptMetadata(metadataToEncrypt);
-    const serializedMetadata = MetadataEncryption.serializeEncryptedMetadata(encryptedMetadata);
+      const encryptedMetadata = MetadataEncryption.encryptMetadata(metadataToEncrypt);
+      const serializedMetadata = MetadataEncryption.serializeEncryptedMetadata(encryptedMetadata);
 
-    const createData: CreateFileData = {
-      filename: `encrypted_${fileId}`,
-      originalSize: fileSize,
-      encryptedSize: fileSize,
-      contentType: 'application/octet-stream',
-      storagePath,
-      storageProvider: config.storage.provider,
-      expiresAt,
-      maxDownloads,
-      encryptedMetadata: serializedMetadata,
-      allowedIps
-    };
+      const createData: CreateFileData & { id: string } = {
+        id: fileId,
+        filename: `encrypted_${fileId}`,
+        originalSize: fileSize,
+        encryptedSize: fileSize,
+        contentType: 'application/octet-stream',
+        storagePath,
+        storageProvider: config.storage.provider,
+        expiresAt,
+        maxDownloads,
+        encryptedMetadata: serializedMetadata,
+        allowedIps
+      };
 
-    const fileMetadata = await this.fileRepository.create(createData);
+      const fileMetadata = await this.fileRepository.create(createData);
 
-    log.info(`File stored from path: ${fileId} (${fileSize} bytes, encrypted metadata) - expires ${expiresAt.toISOString()}`);
-    return fileMetadata;
+      log.info(`File stored from path: ${fileMetadata.id} (${fileSize} bytes, encrypted metadata) - expires ${expiresAt.toISOString()}`);
+      return fileMetadata;
+    } catch (error) {
+      try {
+        await this.storageManager.delete(storagePath);
+      } catch (cleanupError) {
+        log.warn(`Failed to roll back stored blob ${storagePath}:`, cleanupError);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -240,6 +262,36 @@ export class FileManagerV2 {
    */
   async isFileAvailable(fileId: string): Promise<boolean> {
     return this.fileRepository.isFileAvailable(fileId);
+  }
+
+  /**
+   * Atomically claim one download slot and log the download. Returns null when
+   * the file does not exist, is expired, or has reached maxDownloads.
+   */
+  async claimDownload(
+    fileId: string,
+    ipAddress?: string | null,
+    userAgent?: string | null
+  ): Promise<FileMetadata | null> {
+    const claimed = await this.fileRepository.claimDownload(fileId);
+    if (!claimed) {
+      return null;
+    }
+
+    const logData: DownloadLogData = {
+      fileId,
+      ipAddress: ipAddress || undefined,
+      userAgent: userAgent || undefined,
+      success: true
+    };
+
+    try {
+      await this.fileRepository.logDownload(logData);
+    } catch (error) {
+      log.error('Error logging download for:', fileId, error);
+    }
+
+    return claimed;
   }
 
   /**

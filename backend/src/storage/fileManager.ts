@@ -90,7 +90,7 @@ export class FileManager {
     originalFilename: string,
     contentType: string,
     retentionHours?: number,
-    _maxDownloads?: number,
+    maxDownloads?: number,
     _uploaderIP?: string,
     _userAgent?: string,
     allowedIps?: string[]
@@ -110,6 +110,7 @@ export class FileManager {
       uploadDate,
       expiresAt,
       downloadCount: 0,
+      ...(maxDownloads !== undefined ? { maxDownloads } : {}),
       ...(allowedIps && allowedIps.length > 0 ? { allowedIps } : {})
     };
 
@@ -165,14 +166,41 @@ export class FileManager {
   }
 
   /**
-   * Check if file exists and is not expired
+   * Check if file exists, is not expired, and has downloads remaining
    */
   async isFileAvailable(fileId: string): Promise<boolean> {
     const metadata = await this.getMetadata(fileId);
     if (!metadata) return false;
     
     const now = new Date();
-    return now < metadata.expiresAt;
+    if (now >= metadata.expiresAt) return false;
+    if (metadata.maxDownloads !== undefined && metadata.downloadCount >= metadata.maxDownloads) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Claim a download slot on the filesystem store. Checks expiry and
+   * maxDownloads before incrementing and persisting metadata.
+   */
+  async claimDownload(
+    fileId: string,
+    _ipAddress?: string | null,
+    _userAgent?: string | null
+  ): Promise<FileMetadata | null> {
+    const metadata = await this.getMetadata(fileId);
+    if (!metadata) return null;
+    if (new Date() >= metadata.expiresAt) return null;
+    if (metadata.maxDownloads !== undefined && metadata.downloadCount >= metadata.maxDownloads) {
+      return null;
+    }
+
+    metadata.downloadCount++;
+    const metadataPath = this.resolvePath(fileId, FileManager.METADATA_EXT);
+    if (!metadataPath) return null;
+    await fs.writeFile(metadataPath, JSON.stringify(metadata, null, 2));
+    return metadata;
   }
 
   /**
@@ -224,8 +252,9 @@ export class FileManager {
           const metadata = JSON.parse(metadataJson) as FileMetadata;
           
           const expiresAt = new Date(metadata.expiresAt);
+          const exhausted = metadata.maxDownloads !== undefined && metadata.downloadCount >= metadata.maxDownloads;
           
-          if (now > expiresAt) {
+          if (now > expiresAt || exhausted) {
             await this.deleteFile(metadata.id);
             cleanedCount++;
           }

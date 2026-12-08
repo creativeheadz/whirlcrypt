@@ -67,32 +67,55 @@ export const cspMiddleware = (req: Request, res: Response, next: NextFunction) =
 };
 
 /**
+ * Extract normalized CSP violation fields from either a legacy
+ * `application/csp-report` wrapper (`{ "csp-report": { ... } }`), a Reporting
+ * API v1 array (`application/reports+json`), or a flat object.
+ */
+export function extractCspViolation(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== 'object') {
+    return null;
+  }
+  if (Array.isArray(body)) {
+    const first = body[0];
+    if (first && typeof first === 'object' && 'body' in first && first.body && typeof first.body === 'object') {
+      return first.body as Record<string, unknown>;
+    }
+    return null;
+  }
+  const obj = body as Record<string, unknown>;
+  const nested = obj['csp-report'];
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    return nested as Record<string, unknown>;
+  }
+  return obj;
+}
+
+/**
  * CSP Violation Report Handler
  */
 export const handleCSPViolation = (req: Request, res: Response) => {
-  const violation = req.body;
+  const violation = extractCspViolation(req.body);
 
-  // Log CSP violations for security monitoring
-  log.warn('CSP Violation Report:', {
-    timestamp: new Date().toISOString(),
-    userAgent: req.headers['user-agent'],
-    ip: req.ip,
-    violation: {
-      documentURI: violation['document-uri'],
-      referrer: violation.referrer,
-      violatedDirective: violation['violated-directive'],
-      effectiveDirective: violation['effective-directive'],
-      originalPolicy: violation['original-policy'],
-      blockedURI: violation['blocked-uri'],
-      statusCode: violation['status-code'],
-      sourceFile: violation['source-file'],
-      lineNumber: violation['line-number'],
-      columnNumber: violation['column-number']
-    }
-  });
-
-  // In production, you might want to send this to a security monitoring service
-  // or store in database for analysis
+  if (violation) {
+    // Log CSP violations for security monitoring
+    log.warn('CSP Violation Report:', {
+      timestamp: new Date().toISOString(),
+      userAgent: req.headers['user-agent'],
+      ip: req.ip,
+      violation: {
+        documentURI: violation['document-uri'] ?? violation.documentURL,
+        referrer: violation.referrer,
+        violatedDirective: violation['violated-directive'],
+        effectiveDirective: violation['effective-directive'] ?? violation.effectiveDirective,
+        originalPolicy: violation['original-policy'] ?? violation.originalPolicy,
+        blockedURI: violation['blocked-uri'] ?? violation.blockedURL,
+        statusCode: violation['status-code'] ?? violation.statusCode,
+        sourceFile: violation['source-file'] ?? violation.sourceFile,
+        lineNumber: violation['line-number'] ?? violation.lineNumber,
+        columnNumber: violation['column-number'] ?? violation.columnNumber
+      }
+    });
+  }
 
   res.status(204).end();
 };
@@ -240,55 +263,4 @@ export const validateFileType = (allowedTypes?: string[]) => {
     
     next();
   };
-};
-
-/**
- * Input sanitization
- */
-export const sanitizeInput = (req: Request, res: Response, next: NextFunction) => {
-  // Sanitize string inputs to prevent XSS
-  const sanitizeString = (str: string): string => {
-    return str.replace(/[<>\"'&]/g, (match) => {
-      const escapeMap: { [key: string]: string } = {
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#x27;',
-        '&': '&amp;'
-      };
-      return escapeMap[match];
-    });
-  };
-  
-  // Recursively sanitize object properties
-  const sanitizeObject = (obj: any): any => {
-    if (typeof obj === 'string') {
-      return sanitizeString(obj);
-    } else if (Array.isArray(obj)) {
-      return obj.map(sanitizeObject);
-    } else if (obj && typeof obj === 'object') {
-      const sanitized: any = {};
-      for (const [key, value] of Object.entries(obj)) {
-        sanitized[key] = sanitizeObject(value);
-      }
-      return sanitized;
-    }
-    return obj;
-  };
-  
-  // Sanitize request body
-  if (req.body) {
-    req.body = sanitizeObject(req.body);
-  }
-  
-  // Sanitize query parameters in place: Express 5 exposes req.query as a
-  // getter-only property, so wholesale reassignment throws at runtime.
-  if (req.query && typeof req.query === 'object') {
-    const query = req.query as Record<string, unknown>;
-    for (const key of Object.keys(query)) {
-      query[key] = sanitizeObject(query[key]);
-    }
-  }
-  
-  next();
 };

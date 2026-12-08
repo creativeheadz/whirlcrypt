@@ -323,7 +323,7 @@ class AdminCLI {
         await this.userRepo.updateUser(user.id, {
           password,
           failedLoginAttempts: 0,
-          lockedUntil: undefined
+          lockedUntil: null
         });
 
         await this.auditRepo.logAction({

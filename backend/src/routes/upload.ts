@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { mkdirSync, promises as fsp } from 'fs';
 import { join } from 'path';
@@ -13,6 +13,65 @@ const log = createLogger('routes/upload');
 
 const router = Router();
 
+class UploadValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UploadValidationError';
+  }
+}
+
+export type ParseIntResult =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+export type ParseOptionalIntResult =
+  | { ok: true; value: number | undefined }
+  | { ok: false; error: string };
+
+/**
+ * Strictly parse retentionHours from multipart form input. Rejects NaN,
+ * floats, trailing garbage ("24abc"), zero, negatives, and values above max.
+ */
+export function parseRetentionHours(
+  raw: unknown,
+  defaultHours: number,
+  maxHours: number
+): ParseIntResult {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, value: Math.min(defaultHours, maxHours) };
+  }
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    return { ok: false, error: `retentionHours must be a positive integer between 1 and ${maxHours}` };
+  }
+  const hours = Number(text);
+  if (!Number.isSafeInteger(hours) || hours < 1) {
+    return { ok: false, error: `retentionHours must be a positive integer between 1 and ${maxHours}` };
+  }
+  if (hours > maxHours) {
+    return { ok: false, error: `Retention period cannot exceed ${maxHours} hours` };
+  }
+  return { ok: true, value: hours };
+}
+
+/**
+ * Strictly parse optional maxDownloads (1..1000).
+ */
+export function parseMaxDownloads(raw: unknown): ParseOptionalIntResult {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, value: undefined };
+  }
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    return { ok: false, error: 'maxDownloads must be a positive integer between 1 and 1000' };
+  }
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 1000) {
+    return { ok: false, error: 'maxDownloads must be a positive integer between 1 and 1000' };
+  }
+  return { ok: true, value: n };
+}
+
 // Multer writes uploads to a tempdir on the same filesystem as the storage path
 // so the subsequent rename-into-place is atomic. ${UPLOAD_DIR}/.tmp keeps both
 // sides under the same mount and avoids EXDEV fallback in the common case.
@@ -21,32 +80,76 @@ const tmpDir = config.storage.local
   : join(process.cwd(), 'uploads', '.tmp');
 mkdirSync(tmpDir, { recursive: true });
 
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: tmpDir,
-    filename: (_req, _file, cb) => {
-      cb(null, `incoming-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
-    },
-  }),
-  limits: {
-    fileSize: config.retention.maxFileSize,
-    files: 1
+const storage = multer.diskStorage({
+  destination: tmpDir,
+  filename: (_req, _file, cb) => {
+    cb(null, `incoming-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   },
-  fileFilter: (req, file, cb) => {
-    if (config.retention.allowedExtensions) {
-      const ext = file.originalname.split('.').pop()?.toLowerCase();
-      if (ext && !config.retention.allowedExtensions.includes(ext)) {
-        return cb(new Error(`File type .${ext} not allowed`));
-      }
-    }
-    cb(null, true);
-  }
 });
 
 const safeUnlink = async (path?: string) => {
   if (!path) return;
   try { await fsp.unlink(path); } catch { /* already gone */ }
 };
+
+/**
+ * Build the multer middleware per request so runtime updates to
+ * config.retention.maxFileSize (via PUT /api/admin/config) take effect
+ * immediately, and translate MulterError / fileFilter rejections into clean
+ * 413/400 JSON responses instead of letting them bubble into the 500 handler.
+ */
+export function createUploadMiddleware() {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const allowed = config.retention.allowedExtensions;
+    const singleUpload = multer({
+      storage,
+      limits: {
+        fileSize: config.retention.maxFileSize,
+        files: 1
+      },
+      fileFilter: (_req, file, cb) => {
+        if (allowed && allowed.length > 0) {
+          // NOTE: v2 web clients always upload opaque ciphertext as
+          // `whirlcrypt.bin` (real filename lives inside the encrypted
+          // envelope), so ALLOWED_EXTENSIONS only applies when configured
+          // explicitly and must include `bin` if web uploads are expected.
+          const lastDot = file.originalname.lastIndexOf('.');
+          const ext = lastDot > 0 ? file.originalname.slice(lastDot + 1).toLowerCase() : '';
+          if (!ext || !allowed.includes(ext)) {
+            return cb(new UploadValidationError(
+              ext ? `File type .${ext} not allowed` : 'File extension required'
+            ));
+          }
+        }
+        cb(null, true);
+      }
+    }).single('file');
+
+    singleUpload(req, res, (err: unknown) => {
+      if (!err) {
+        return next();
+      }
+      void safeUnlink(req.file?.path);
+
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'File too large' });
+          return;
+        }
+        res.status(400).json({ error: err.message });
+        return;
+      }
+
+      if (err instanceof UploadValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+
+      log.error('Upload middleware error:', err);
+      res.status(500).json({ error: 'Upload failed' });
+    });
+  };
+}
 
 /**
  * Upload and store an already-encrypted file.
@@ -57,34 +160,30 @@ const safeUnlink = async (path?: string) => {
  * the request body to a temp file on disk to keep memory bounded for
  * large uploads, then the storage provider renames it into place.
  */
-router.post('/', upload.single('file'), async (req: Request, res: Response) => {
+router.post('/', createUploadMiddleware(), async (req: Request, res: Response) => {
   const tempPath = req.file?.path;
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
 
-    const retentionHours = req.body.retentionHours
-      ? parseInt(req.body.retentionHours)
-      : config.retention.defaultRetentionHours;
-
-    if (retentionHours > config.retention.maxRetentionHours) {
+    const retentionParsed = parseRetentionHours(
+      req.body.retentionHours,
+      config.retention.defaultRetentionHours,
+      config.retention.maxRetentionHours
+    );
+    if (!retentionParsed.ok) {
       await safeUnlink(tempPath);
-      return res.status(400).json({
-        error: `Retention period cannot exceed ${config.retention.maxRetentionHours} hours`
-      });
+      return res.status(400).json({ error: retentionParsed.error });
     }
+    const retentionHours = retentionParsed.value;
 
-    let maxDownloads: number | undefined;
-    if (req.body.maxDownloads !== undefined && req.body.maxDownloads !== '') {
-      maxDownloads = parseInt(req.body.maxDownloads, 10);
-      if (!Number.isFinite(maxDownloads) || maxDownloads < 1 || maxDownloads > 1000) {
-        await safeUnlink(tempPath);
-        return res.status(400).json({
-          error: 'maxDownloads must be a positive integer between 1 and 1000'
-        });
-      }
+    const maxDownloadsParsed = parseMaxDownloads(req.body.maxDownloads);
+    if (!maxDownloadsParsed.ok) {
+      await safeUnlink(tempPath);
+      return res.status(400).json({ error: maxDownloadsParsed.error });
     }
+    const maxDownloads = maxDownloadsParsed.value;
 
     let allowedIps: string[] | undefined;
     if (req.body.allowedIps !== undefined && String(req.body.allowedIps).trim() !== '') {
@@ -123,12 +222,6 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
     await safeUnlink(tempPath);
 
     log.error('Upload error:', error);
-
-    if (error instanceof multer.MulterError) {
-      if (error.code === 'LIMIT_FILE_SIZE') {
-        return res.status(413).json({ error: 'File too large' });
-      }
-    }
 
     // Logged above; clients get a generic message (multer size limits already
     // answered 413 with a safe message, filesystem/DB errors must not leak).

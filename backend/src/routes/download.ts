@@ -1,5 +1,4 @@
 import { Router, Request, Response } from 'express';
-import { createReadStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { getFileManager } from '../services/fileManagerService';
 import { downloadRateLimitMiddleware } from '../middleware/security';
@@ -26,7 +25,19 @@ export function isAllowedForIp(req: Request, metadata: FileMetadata): boolean {
 }
 
 /**
- * Download and decrypt file
+ * True when a stream pipeline error came from the client cancelling or
+ * disconnecting mid-transfer rather than a server-side read failure.
+ */
+export function isClientDisconnectError(err: unknown, req: Request, res: Response): boolean {
+  if (req.destroyed || res.destroyed) {
+    return true;
+  }
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ERR_STREAM_PREMATURE_CLOSE' || code === 'ECONNRESET' || code === 'EPIPE';
+}
+
+/**
+ * Download encrypted file
  * GET /api/download/:id
  */
 router.get('/:id', downloadRateLimitMiddleware, async (req: Request, res: Response) => {
@@ -41,16 +52,10 @@ router.get('/:id', downloadRateLimitMiddleware, async (req: Request, res: Respon
     // the URL fragment and never transmits it — the server has no business
     // seeing it — so the gate has been removed.)
 
-    // Check if file exists and is available
-    const isAvailable = await fileManager.isFileAvailable(id);
-    if (!isAvailable) {
-      return res.status(404).json({ error: 'File not found or expired' });
-    }
-
-    // Get file metadata first
+    // Check metadata + IP allowlist BEFORE spending download budget.
     const metadata = await fileManager.getMetadata(id);
     if (!metadata) {
-      return res.status(404).json({ error: 'File not found' });
+      return res.status(404).json({ error: 'File not found or expired' });
     }
 
     if (!isAllowedForIp(req, metadata)) {
@@ -58,9 +63,11 @@ router.get('/:id', downloadRateLimitMiddleware, async (req: Request, res: Respon
       return res.status(404).json({ error: 'File not found or expired' });
     }
 
-    // Increment download counter and log download (if supported by the file manager)
-    if ('incrementDownloadCount' in fileManager) {
-      await fileManager.incrementDownloadCount(id, req.ip, req.get('User-Agent'));
+    // Atomically verify active/unexpired/under-maxDownloads and claim one slot.
+    // Prevents concurrent requests from racing past maxDownloads = 1.
+    const claimed = await fileManager.claimDownload(id, req.ip, req.get('User-Agent'));
+    if (!claimed) {
+      return res.status(404).json({ error: 'File not found or expired' });
     }
 
     // Set response headers for encrypted file
@@ -71,41 +78,46 @@ router.get('/:id', downloadRateLimitMiddleware, async (req: Request, res: Respon
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
 
-    // For FileManagerV2 with database, try to stream if possible
+    // For FileManagerV2 with database, stream directly from disk
     if ('getFileStream' in fileManager && typeof fileManager.getFileStream === 'function') {
-      try {
-        const stream = await fileManager.getFileStream(id);
-        if (stream) {
-          // Set content length if we have the size
-          if (metadata.encryptedSize || metadata.size) {
-            res.setHeader('Content-Length', (metadata.encryptedSize || metadata.size).toString());
-          }
-
-          // Stream the file
-          await pipeline(stream, res);
-          return;
+      const stream = await fileManager.getFileStream(id);
+      if (stream) {
+        if (claimed.encryptedSize || claimed.size) {
+          res.setHeader('Content-Length', (claimed.encryptedSize || claimed.size).toString());
         }
-      } catch (streamError) {
-        log.warn('Streaming failed, falling back to buffer method:', streamError);
+
+        try {
+          await pipeline(stream, res);
+        } catch (streamError) {
+          if (isClientDisconnectError(streamError, req, res)) {
+            log.debug(`Download aborted by client for ${id}`);
+            return;
+          }
+          // Headers/bytes may already be on the wire: never fall back to
+          // buffering the file or re-sending headers.
+          log.error('Stream error while downloading file ID:', id, streamError);
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Download failed' });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        }
+        return;
       }
     }
 
-    // Fallback: Get file data as buffer (for compatibility with existing FileManager)
+    // Fallback: Get file data as buffer (for providers without streaming)
     const encryptedData = await fileManager.getFileData(id);
     if (!encryptedData) {
       return res.status(404).json({ error: 'File not found' });
     }
 
-    // Set content length
     res.setHeader('Content-Length', encryptedData.length.toString());
-
-    // Send encrypted file (client will decrypt)
     res.send(encryptedData);
 
   } catch (error) {
     log.error('Download error for file ID:', req.params.id, error);
 
-    // More detailed error logging
     if (error instanceof Error) {
       log.error('Error details:', {
         message: error.message,
@@ -114,9 +126,11 @@ router.get('/:id', downloadRateLimitMiddleware, async (req: Request, res: Respon
       });
     }
 
-    // Details are logged server-side above; clients get a generic message so
-    // filesystem/DB internals never leak into API responses.
-    res.status(500).json({ error: 'Download failed' });
+    if (!res.headersSent) {
+      // Details are logged server-side above; clients get a generic message so
+      // filesystem/DB internals never leak into API responses.
+      res.status(500).json({ error: 'Download failed' });
+    }
   }
 });
 

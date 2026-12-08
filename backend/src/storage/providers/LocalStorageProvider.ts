@@ -1,5 +1,5 @@
 import { promises as fs } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve, sep } from 'path';
 import { resolveWithinBase } from '../../utils/storagePath';
 import { randomUUID } from 'crypto';
 import {
@@ -252,13 +252,18 @@ export class LocalStorageProvider implements StorageProvider {
         };
       }
 
-      // Test write and read operations
+      // Test write and read operations using a unique filename per probe so
+      // concurrent /api/health and /api/admin/stats calls never race on unlink.
       const testData = Buffer.from('health-check');
-      const testPath = join(this.basePath, '.health-check');
-      
-      await fs.writeFile(testPath, testData);
-      const readData = await fs.readFile(testPath);
-      await fs.unlink(testPath);
+      const testPath = join(this.basePath, `.health-check-${randomUUID()}`);
+
+      let readData: Buffer;
+      try {
+        await fs.writeFile(testPath, testData);
+        readData = await fs.readFile(testPath);
+      } finally {
+        await fs.unlink(testPath).catch(() => {});
+      }
       
       if (!testData.equals(readData)) {
         return {
@@ -305,16 +310,18 @@ export class LocalStorageProvider implements StorageProvider {
   }
 
   private async cleanupEmptyDirectories(dirPath: string): Promise<void> {
-    if (dirPath === this.basePath) {
-      return; // Don't delete the base path
+    const resolvedBase = resolve(this.basePath);
+    const resolvedDir = resolve(dirPath);
+    if (resolvedDir === resolvedBase || !resolvedDir.startsWith(resolvedBase + sep)) {
+      return; // Never delete the base path or anything outside it
     }
 
     try {
-      const entries = await fs.readdir(dirPath);
+      const entries = await fs.readdir(resolvedDir);
       if (entries.length === 0) {
-        await fs.rmdir(dirPath);
+        await fs.rmdir(resolvedDir);
         // Recursively clean up parent directory
-        await this.cleanupEmptyDirectories(dirname(dirPath));
+        await this.cleanupEmptyDirectories(dirname(resolvedDir));
       }
     } catch (error) {
       // Ignore errors during cleanup

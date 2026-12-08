@@ -4,7 +4,13 @@ import { Download as DownloadIcon, AlertCircle, CheckCircle2, Lock, KeyRound, Fi
 import { ClientCrypto, EnvelopeMetadata } from '../crypto/rfc8188'
 import { verifyAttestation, fingerprint as computeFingerprint } from '../crypto/identity'
 import { sanitizeDownloadFilename } from '../utils/filename'
-import { downloadProgressPercent, readContentLength } from '../utils/transfer'
+import {
+  bufferStreamWithCap,
+  buildSavePickerOptions,
+  downloadProgressPercent,
+  isCryptoAuthError,
+  readContentLength,
+} from '../utils/transfer'
 import axios from 'axios'
 
 type AttestationStatus = 'none' | 'verifying' | 'valid' | 'invalid'
@@ -62,9 +68,17 @@ const Download: React.FC = () => {
   // effect re-run (StrictMode) must not wipe keys with a spurious error.
   const parsedForId = useRef<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  // For passphrase-locked links, retain the encrypted bytes in memory if the
+  // first attempt fails auth (wrong passphrase) so retrying does not re-fetch
+  // and lose a burn-after-reading file. Capped to avoid OOM on huge files.
+  const PASSPHRASE_RETRY_CACHE_MAX_BYTES = 150 * 1024 * 1024
+  const cachedCiphertextRef = useRef<Promise<Uint8Array | null> | null>(null)
+  const cachedTotalBytesRef = useRef<number | null>(null)
   useEffect(() => {
     if (parsedForId.current === id) return
     parsedForId.current = id ?? null
+    cachedCiphertextRef.current = null
+    cachedTotalBytesRef.current = null
     const parsed = ClientCrypto.extractKeysFromUrl()
     if (!parsed) {
       setState(prev => ({
@@ -133,42 +147,80 @@ const Download: React.FC = () => {
     abortRef.current = controller
     setState(prev => ({ ...prev, downloading: true, progress: 0, receivedBytes: 0, totalBytes: null, error: null, passphraseError: null }))
 
+    let fileWriter: { write: (data: Uint8Array) => Promise<void>; close: () => Promise<void>; abort: () => Promise<void> } | null = null
+    let teeCacheBranch: ReadableStream<Uint8Array> | null = null
+    let metadataVerified = false
+
     try {
-      const response = await fetch(`/api/download/${id}`, { signal: controller.signal })
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}))
-        throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`)
+      let encryptedStream: ReadableStream<Uint8Array>
+      let totalBytes: number | null
+
+      // Reuse already-fetched ciphertext when retrying a wrong passphrase so
+      // burn-after-reading links aren't lost on a typo.
+      const cachedBytes = cachedCiphertextRef.current ? await cachedCiphertextRef.current : null
+      if (cachedBytes) {
+        totalBytes = cachedTotalBytesRef.current ?? cachedBytes.length
+        encryptedStream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(cachedBytes)
+            c.close()
+          },
+        })
+      } else {
+        const response = await fetch(`/api/download/${id}`, { signal: controller.signal })
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}))
+          throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`)
+        }
+        if (!response.body) throw new Error('Response body is not available')
+        totalBytes = readContentLength(response)
+
+        // Tee passphrase-locked streams within the cache cap so if Record 0
+        // fails auth we can preserve the ciphertext for a retry. As soon as
+        // Record 0 passes (onMetadata), we cancel the backup branch immediately.
+        if (state.passphraseSalt && (totalBytes === null || totalBytes <= PASSPHRASE_RETRY_CACHE_MAX_BYTES)) {
+          const [decryptBranch, cacheBranch] = response.body.tee()
+          encryptedStream = decryptBranch
+          teeCacheBranch = cacheBranch
+          cachedTotalBytesRef.current = totalBytes
+        } else {
+          encryptedStream = response.body
+        }
       }
-      if (!response.body) throw new Error('Response body is not available')
-      const totalBytes = readContentLength(response)
+
       setState(prev => ({ ...prev, totalBytes }))
 
       let metadata: EnvelopeMetadata | null = null
-      let fileWriter: any = null
       const blobParts: Uint8Array[] = []
       let receivedBytes = 0
 
       const useFileSystemAPI = 'showSaveFilePicker' in window
 
       await ClientCrypto.decryptEnvelopeToSink(
-        response.body,
+        encryptedStream,
         key,
         state.salt,
         {
           onMetadata: async (m) => {
             metadata = m
+            metadataVerified = true
+            // Passphrase succeeded: drop the retry tee branch right away so
+            // large downloads don't buffer a second copy in memory.
+            if (teeCacheBranch) {
+              void teeCacheBranch.cancel().catch(() => {})
+              teeCacheBranch = null
+            }
             if (useFileSystemAPI) {
               try {
-                const handle = await (window as any).showSaveFilePicker({
-                  suggestedName: sanitizeDownloadFilename(m.filename),
-                  types: [{
-                    description: m.contentType || 'File',
-                    accept: { [m.contentType || 'application/octet-stream']: ['.*'] },
-                  }],
-                })
+                const handle = await (window as any).showSaveFilePicker(
+                  buildSavePickerOptions(sanitizeDownloadFilename(m.filename))
+                )
                 fileWriter = await handle.createWritable()
               } catch (e: any) {
-                if (e?.name === 'AbortError') throw e
+                if (e?.name === 'AbortError') {
+                  controller.abort()
+                  throw e
+                }
               }
             }
             setState(prev => ({
@@ -187,6 +239,7 @@ const Download: React.FC = () => {
           onComplete: async () => {
             if (fileWriter) {
               await fileWriter.close()
+              fileWriter = null
             } else {
               const filename = metadata?.filename ?? `decrypted-file-${id?.substring(0, 8)}`
               const contentType = metadata?.contentType || 'application/octet-stream'
@@ -211,6 +264,10 @@ const Download: React.FC = () => {
         }
       )
 
+      // Decryption succeeded: release any cached ciphertext.
+      cachedCiphertextRef.current = null
+      cachedTotalBytesRef.current = null
+
       const filename = metadata?.filename ?? `decrypted-file-${id?.substring(0, 8)}`
       const contentType = metadata?.contentType || 'application/octet-stream'
 
@@ -222,21 +279,34 @@ const Download: React.FC = () => {
         fileInfo: { filename, size: receivedBytes, contentType },
       }))
     } catch (error) {
+      // Never leave a partial/unauthenticated file open on disk.
+      if (fileWriter) {
+        await fileWriter.abort().catch(() => {})
+        fileWriter = null
+      }
+
       console.error('Download error:', error)
       if (error instanceof Error && error.name === 'AbortError') {
+        if (teeCacheBranch) {
+          void teeCacheBranch.cancel().catch(() => {})
+          teeCacheBranch = null
+        }
         setState(prev => ({ ...prev, downloading: false, progress: 0, error: 'Download cancelled.' }))
         return
       }
-      const isAuthFailure = error instanceof Error && (
-        error.message.includes('OperationError') ||
-        error.message.includes('salt mismatch') ||
-        error.message.includes('delimiter')
-      )
+      const isAuthFailure = isCryptoAuthError(error)
 
       // A passphrase-locked link that fails AES-GCM auth almost always means
-      // a wrong passphrase. Steer the user back to the passphrase input
-      // rather than treating the page as terminally broken.
+      // a wrong passphrase. Drain the backup branch into memory so the next
+      // retry decrypts locally without re-fetching (preserving burn-after-read).
       if (state.passphraseSalt && isAuthFailure) {
+        if (teeCacheBranch && !metadataVerified) {
+          cachedCiphertextRef.current = bufferStreamWithCap(
+            teeCacheBranch,
+            PASSPHRASE_RETRY_CACHE_MAX_BYTES
+          )
+          teeCacheBranch = null
+        }
         setState(prev => ({
           ...prev,
           downloading: false,
@@ -246,13 +316,18 @@ const Download: React.FC = () => {
         return
       }
 
+      if (teeCacheBranch) {
+        void teeCacheBranch.cancel().catch(() => {})
+        teeCacheBranch = null
+      }
+
       let errorMessage = 'Download failed'
       if (axios.isAxiosError(error)) {
         errorMessage = error.response?.data?.error || `HTTP ${error.response?.status}: ${error.message}`
+      } else if (isAuthFailure && !(error instanceof Error && error.message.includes('delimiter'))) {
+        errorMessage = 'Decryption failed — the link is from a different file or has been tampered with.'
       } else if (error instanceof Error) {
-        if (error.message.includes('salt mismatch') || error.message.includes('OperationError')) {
-          errorMessage = 'Decryption failed — the link is from a different file or has been tampered with.'
-        } else if (error.message.includes('delimiter')) {
+        if (error.message.includes('delimiter')) {
           errorMessage = `Decryption failed — record format invalid: ${error.message}`
         } else if (error.message.includes('metadata')) {
           errorMessage = `Decryption succeeded but metadata header is corrupt: ${error.message}`

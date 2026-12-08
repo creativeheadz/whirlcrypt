@@ -148,6 +148,6 @@ if (secretErrors.length > 0) {
   throw new Error(
     'Refusing to start in production with insecure secrets:\n' +
     secretErrors.map((e) => `  - ${e}`).join('\n') +
-    '\nGenerate values with: node -e "log.info(require(\'crypto\').randomBytes(48).toString(\'base64\'))"'
+    '\nGenerate values with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'base64\'))"'
   );
 }

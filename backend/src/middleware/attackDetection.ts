@@ -1,5 +1,4 @@
 import { Request, Response, NextFunction } from 'express';
-import { join } from 'path';
 import { AttackLogger } from '../services/AttackLogger';
 import { BanManager } from '../services/BanManager';
 
@@ -206,11 +205,6 @@ export class AttackDetectionMiddleware {
 
       // Log regular 404
       await this.attackLogger.log404(ip, userAgent, path, method);
-
-      // Check if request accepts HTML
-      if (req.accepts('html')) {
-        return res.status(404).sendFile(join(__dirname, '../../public/404.html'));
-      }
 
       res.status(404).json({
         error: 'Not found',

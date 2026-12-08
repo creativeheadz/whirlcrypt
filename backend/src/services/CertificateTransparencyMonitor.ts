@@ -37,15 +37,14 @@ export interface CTMonitoringResult {
   newCertificates: number;
 }
 
-export class CertificateTransparencyMonitor {
-  private static readonly CT_LOGS = [
-    'https://ct.googleapis.com/logs/argon2024/',
-    'https://ct.googleapis.com/logs/xenon2024/',
-    'https://ct.cloudflare.com/logs/nimbus2024/',
-    'https://ct.digicert.com/log/',
-    'https://ct.letsencrypt.org/2024h1/'
-  ];
+/** Strict RFC 1123 hostname validation (rejects URLs, paths, spaces, IPs, etc.). */
+const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
+export function isValidDomain(domain: unknown): domain is string {
+  return typeof domain === 'string' && DOMAIN_RE.test(domain.trim());
+}
+
+export class CertificateTransparencyMonitor {
   private static readonly SUSPICIOUS_PATTERNS = [
     /phishing/i,
     /malware/i,
@@ -60,18 +59,25 @@ export class CertificateTransparencyMonitor {
 
   private knownCertificates: Set<string> = new Set();
   private monitoredDomains: string[] = [];
+  private lastMonitoring?: Date;
 
   constructor(domains: string[] = []) {
-    this.monitoredDomains = domains;
+    this.monitoredDomains = domains
+      .map(d => d.trim().toLowerCase())
+      .filter(d => isValidDomain(d));
   }
 
   /**
    * Add domain to monitoring list
    */
   addDomain(domain: string): void {
-    if (!this.monitoredDomains.includes(domain)) {
-      this.monitoredDomains.push(domain);
-      log.info(`Added domain to CT monitoring: ${domain}`);
+    const normalized = domain.trim().toLowerCase();
+    if (!isValidDomain(normalized)) {
+      throw new Error(`Invalid domain name: ${domain}`);
+    }
+    if (!this.monitoredDomains.includes(normalized)) {
+      this.monitoredDomains.push(normalized);
+      log.info(`Added domain to CT monitoring: ${normalized}`);
     }
   }
 
@@ -79,11 +85,19 @@ export class CertificateTransparencyMonitor {
    * Remove domain from monitoring
    */
   removeDomain(domain: string): void {
-    const index = this.monitoredDomains.indexOf(domain);
+    const normalized = domain.trim().toLowerCase();
+    const index = this.monitoredDomains.indexOf(normalized);
     if (index > -1) {
       this.monitoredDomains.splice(index, 1);
-      log.info(`Removed domain from CT monitoring: ${domain}`);
+      log.info(`Removed domain from CT monitoring: ${normalized}`);
     }
+  }
+
+  /**
+   * Return a copy of the currently monitored domains list
+   */
+  getMonitoredDomains(): string[] {
+    return [...this.monitoredDomains];
   }
 
   /**
@@ -116,7 +130,9 @@ export class CertificateTransparencyMonitor {
   }
 
   /**
-   * Monitor a specific domain for certificates
+   * Monitor a specific domain for certificates via crt.sh (which already
+   * aggregates across public CT logs — querying once per domain avoids
+   * duplicate entries and rate-limit storms).
    */
   async monitorDomain(domain: string): Promise<CTMonitoringResult> {
     log.info(`Monitoring CT logs for domain: ${domain}`);
@@ -125,50 +141,48 @@ export class CertificateTransparencyMonitor {
     const suspiciousCertificates: CTLogEntry[] = [];
     let newCertificates = 0;
 
-    // Query multiple CT logs for comprehensive coverage
-    for (const logUrl of CertificateTransparencyMonitor.CT_LOGS) {
-      try {
-        const certificates = await this.queryCTLog(logUrl, domain);
-        
-        for (const cert of certificates) {
-          const certHash = this.getCertificateHash(cert);
-          
-          // Check if this is a new certificate
-          if (!this.knownCertificates.has(certHash)) {
-            this.knownCertificates.add(certHash);
-            newCertificates++;
-          }
-          
-          allCertificates.push(cert);
-          
-          // Check for suspicious patterns
-          if (this.isSuspiciousCertificate(cert, domain)) {
-            suspiciousCertificates.push(cert);
-          }
+    try {
+      const certificates = await this.queryCrtSh(domain);
+
+      for (const cert of certificates) {
+        const certHash = this.getCertificateHash(cert);
+
+        // Check if this is a new certificate
+        if (!this.knownCertificates.has(certHash)) {
+          this.knownCertificates.add(certHash);
+          newCertificates++;
         }
-        
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        log.warn(`Failed to query CT log ${logUrl}:`, message);
+
+        allCertificates.push(cert);
+
+        // Check for suspicious patterns
+        if (this.isSuspiciousCertificate(cert, domain)) {
+          suspiciousCertificates.push(cert);
+        }
       }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      log.warn(`Failed to query crt.sh for ${domain}:`, message);
     }
+
+    const checkedAt = new Date();
+    this.lastMonitoring = checkedAt;
 
     return {
       domain,
       certificates: allCertificates,
       suspiciousCertificates,
-      lastChecked: new Date(),
+      lastChecked: checkedAt,
       totalFound: allCertificates.length,
       newCertificates
     };
   }
 
   /**
-   * Query a specific CT log for domain certificates
+   * Query crt.sh for domain certificates
    */
-  private async queryCTLog(logUrl: string, domain: string): Promise<CTLogEntry[]> {
+  private async queryCrtSh(domain: string): Promise<CTLogEntry[]> {
     try {
-      // Use crt.sh API as it's more accessible than raw CT logs
       const crtShUrl = `https://crt.sh/?q=${encodeURIComponent(domain)}&output=json`;
       
       const response = await axios.get(crtShUrl, {
@@ -200,7 +214,7 @@ export class CertificateTransparencyMonitor {
 
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
-      log.warn(`Failed to query ${logUrl}:`, message);
+      log.warn(`Failed to query crt.sh for ${domain}:`, message);
       return [];
     }
   }
@@ -283,13 +297,15 @@ export class CertificateTransparencyMonitor {
    */
   getStatistics(): {
     monitoredDomains: number;
+    monitoredDomainList: string[];
     knownCertificates: number;
     lastMonitoring?: Date;
   } {
     return {
       monitoredDomains: this.monitoredDomains.length,
+      monitoredDomainList: this.getMonitoredDomains(),
       knownCertificates: this.knownCertificates.size,
-      lastMonitoring: new Date() // In production, track actual last monitoring time
+      lastMonitoring: this.lastMonitoring
     };
   }
 

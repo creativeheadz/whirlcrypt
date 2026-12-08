@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction, RequestHandler } from 'express';
 import { JWTManager, JWTPayload } from './jwt';
-import { AdminUserRepository, AdminSessionRepository, AdminAuditRepository } from '../database/models/AdminUser';
+import { AdminUserRepository, AdminSessionRepository, AdminAuditRepository, AdminSession } from '../database/models/AdminUser';
 
 import { createLogger } from '../utils/logger';
 
@@ -42,6 +42,32 @@ export class AuthMiddleware {
   private static sessionRepo = new AdminSessionRepository();
   private static auditRepo = new AdminAuditRepository();
 
+  private static readonly UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /**
+   * Resolve an active session for a verified JWT. Checks token_hash first,
+   * then falls back to the signed sessionId so in-flight parallel requests
+   * during a token refresh do not trip over a just-rotated hash, while
+   * pre-deploy sessions (whose JWT sessionId wasn't stored in admin_sessions.id)
+   * still match by token_hash.
+   */
+  private static async findActiveSession(
+    tokenHash: string,
+    payload: JWTPayload
+  ): Promise<AdminSession | null> {
+    const byHash = await AuthMiddleware.sessionRepo.findByTokenHash(tokenHash);
+    if (byHash) {
+      return byHash;
+    }
+    if (payload.sessionId && AuthMiddleware.UUID_RE.test(payload.sessionId)) {
+      const byId = await AuthMiddleware.sessionRepo.findById(payload.sessionId);
+      if (byId && byId.userId === payload.userId) {
+        return byId;
+      }
+    }
+    return null;
+  }
+
   /**
    * Middleware to require admin authentication
    */
@@ -81,7 +107,7 @@ export class AuthMiddleware {
 
       // Verify session exists and is valid
       const tokenHash = JWTManager.generateTokenHash(token);
-      const session = await AuthMiddleware.sessionRepo.findByTokenHash(tokenHash);
+      const session = await AuthMiddleware.findActiveSession(tokenHash, payload);
       
       if (!session) {
         await AuthMiddleware.logFailedAuth(req, 'Session not found', payload.username);
@@ -129,10 +155,20 @@ export class AuthMiddleware {
         sessionId: session.id
       };
 
-      // Refresh token if needed
+      // Refresh token if needed — persist the rotated hash/expiry BEFORE
+      // exposing X-New-Token so the client never receives an unregistered JWT.
       if (JWTManager.shouldRefreshToken(payload)) {
         const newToken = JWTManager.generateToken(user, session.id);
-        res.setHeader('X-New-Token', newToken);
+        const newTokenHash = JWTManager.generateTokenHash(newToken);
+        const newExpiresAt = JWTManager.getTokenExpiration();
+        const rotated = await AuthMiddleware.sessionRepo.rotateSessionToken(
+          session.id,
+          newTokenHash,
+          newExpiresAt
+        );
+        if (rotated) {
+          res.setHeader('X-New-Token', newToken);
+        }
       }
 
       next();
@@ -222,7 +258,7 @@ export class AuthMiddleware {
         const payload = JWTManager.verifyToken(token);
         if (payload && !JWTManager.isTokenExpired(payload)) {
           const tokenHash = JWTManager.generateTokenHash(token);
-          const session = await AuthMiddleware.sessionRepo.findByTokenHash(tokenHash);
+          const session = await AuthMiddleware.findActiveSession(tokenHash, payload);
           
           if (session) {
             const user = await AuthMiddleware.userRepo.findById(payload.userId);
