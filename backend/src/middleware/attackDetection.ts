@@ -58,7 +58,10 @@ const PERMANENT_BAN_PATTERNS = [
   /system/i
 ];
 
-// User agents that indicate automated tools
+// User agents that indicate offensive vulnerability/port scanners.
+// Deliberately excludes legitimate HTTP clients (curl, wget, python-requests)
+// and generic "bot"/"crawler" substrings so uptime monitors and CLI users are
+// never permanently banned.
 const SUSPICIOUS_USER_AGENTS = [
   /nmap/i,
   /masscan/i,
@@ -69,12 +72,11 @@ const SUSPICIOUS_USER_AGENTS = [
   /dirb/i,
   /dirbuster/i,
   /wpscan/i,
-  /python-requests/i,
-  /curl\/7\./i, // Basic curl requests
-  /wget/i,
-  /scanner/i,
-  /bot/i,
-  /crawler/i
+  /nuclei/i,
+  /acunetix/i,
+  /nessus/i,
+  /openvas/i,
+  /zgrab/i
 ];
 
 export interface AttackInfo {
@@ -103,8 +105,8 @@ export class AttackDetectionMiddleware {
       const path = req.path;
       const method = req.method;
 
-      // Always allow security dashboard API calls
-      if (path.startsWith('/api/security/')) {
+      // Always allow security telemetry & public liveness/config probes
+      if (path.startsWith('/api/security/') || path === '/api/health' || path === '/api/config') {
         return next();
       }
 
@@ -214,9 +216,9 @@ export class AttackDetectionMiddleware {
   }
 
   /**
-   * Analyze request for attack patterns
+   * Analyze request for attack patterns (public for unit testing)
    */
-  private static analyzeRequest(ip: string, userAgent: string, path: string, method: string): AttackInfo | null {
+  static analyzeRequest(ip: string, userAgent: string, path: string, method: string): AttackInfo | null {
     // Check for permanent ban patterns
     const isPermanentBanPattern = PERMANENT_BAN_PATTERNS.some(pattern => 
       pattern.test(path)

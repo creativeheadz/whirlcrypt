@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import ipaddr, { IPv6 } from 'ipaddr.js';
 import { DatabaseConnection } from '../database/connection';
+import { isFilesystemFallback } from './fileManagerService';
 import { AttackInfo } from '../middleware/attackDetection';
 
 import { createLogger } from '../utils/logger';
@@ -40,19 +41,51 @@ export interface WallOfShameEntry {
 export class BanManager {
   private pool: Pool;
 
-  // Whitelist for IPs that should never be banned
-  private readonly WHITELIST_IPS = [
+  // Default whitelist: loopback and RFC 1918 private networks. Additional
+  // deployment-specific IPs/CIDRs come from BAN_WHITELIST_IPS (comma-separated).
+  private static readonly DEFAULT_WHITELIST_IPS = [
     '127.0.0.1',
     '::1',
-    '192.168.1.100', // Your server IP
-    '81.150.150.132', // User's IP - whitelisted
     '10.0.0.0/8',    // Private networks
     '172.16.0.0/12', // Private networks
     '192.168.0.0/16' // Private networks
   ];
 
-  constructor() {
+  private static readonly CACHE_TTL_MS = 30_000;
+  private static readonly MAX_CACHE_ENTRIES = 10_000;
+
+  private readonly whitelistIps: string[];
+  private readonly banCache = new Map<string, { banned: boolean; expiresAt: number }>();
+
+  constructor(extraWhitelist?: string[]) {
     this.pool = DatabaseConnection.getPool();
+    const fromEnv = (process.env.BAN_WHITELIST_IPS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    this.whitelistIps = [
+      ...BanManager.DEFAULT_WHITELIST_IPS,
+      ...fromEnv,
+      ...(extraWhitelist ?? []),
+    ];
+  }
+
+  private setCache(ip: string, banned: boolean, ttlMs: number = BanManager.CACHE_TTL_MS): void {
+    const now = Date.now();
+    if (this.banCache.size >= BanManager.MAX_CACHE_ENTRIES && !this.banCache.has(ip)) {
+      for (const [key, entry] of this.banCache.entries()) {
+        if (entry.expiresAt <= now) {
+          this.banCache.delete(key);
+        }
+      }
+      if (this.banCache.size >= BanManager.MAX_CACHE_ENTRIES) {
+        const oldest = this.banCache.keys().next().value;
+        if (oldest !== undefined) {
+          this.banCache.delete(oldest);
+        }
+      }
+    }
+    this.banCache.set(ip, { banned, expiresAt: now + ttlMs });
   }
 
   /**
@@ -71,7 +104,7 @@ export class BanManager {
     if (addr.kind() === 'ipv6' && (addr as IPv6).isIPv4MappedAddress()) {
       addr = (addr as IPv6).toIPv4Address();
     }
-    return this.WHITELIST_IPS.some((entry) => {
+    return this.whitelistIps.some((entry) => {
       try {
         if (entry.includes('/')) {
           const [network, prefix] = ipaddr.parseCIDR(entry);
@@ -85,12 +118,26 @@ export class BanManager {
   }
 
   /**
-   * Check if an IP is currently banned
+   * Check if an IP is currently banned (backed by a short bounded TTL cache so
+   * every HTTP request doesn't hit PostgreSQL, and bypassed in no-DB fallback).
    */
   async isBanned(ip: string): Promise<boolean> {
     // Never ban whitelisted IPs
     if (this.isIPWhitelisted(ip)) {
       return false;
+    }
+
+    if (isFilesystemFallback()) {
+      return false;
+    }
+
+    const now = Date.now();
+    const cached = this.banCache.get(ip);
+    if (cached && cached.expiresAt > now) {
+      return cached.banned;
+    }
+    if (cached) {
+      this.banCache.delete(ip);
     }
 
     const query = `
@@ -102,7 +149,9 @@ export class BanManager {
 
     try {
       const result = await this.pool.query(query, [ip]);
-      return result.rows.length > 0;
+      const banned = result.rows.length > 0;
+      this.setCache(ip, banned);
+      return banned;
     } catch (error) {
       log.error('Error checking ban status:', error);
       return false;
@@ -149,6 +198,7 @@ export class BanManager {
 
     try {
       await this.pool.query(query, values);
+      this.setCache(ip, true);
       log.info(`PERMANENT BAN: ${ip} for ${attackInfo.category} (${attackInfo.path})`);
     } catch (error) {
       log.error('Error applying permanent ban:', error);
@@ -204,6 +254,7 @@ export class BanManager {
 
     try {
       await this.pool.query(query, values);
+      this.setCache(ip, true, Math.min(BanManager.CACHE_TTL_MS, Math.max(1000, durationMinutes * 60 * 1000)));
       log.info(`TEMPORARY BAN: ${ip} for ${durationMinutes} minutes (${attackInfo.path})`);
     } catch (error) {
       log.error('Error applying temporary ban:', error);
@@ -411,6 +462,11 @@ export class BanManager {
       const cleanedCount = result.rowCount || 0;
       
       if (cleanedCount > 0) {
+        for (const [ip, entry] of this.banCache.entries()) {
+          if (entry.banned) {
+            this.banCache.delete(ip);
+          }
+        }
         log.info(`Cleaned up ${cleanedCount} expired bans`);
       }
       
@@ -436,6 +492,7 @@ export class BanManager {
       const unbanned = (result.rowCount || 0) > 0;
       
       if (unbanned) {
+        this.banCache.delete(ip);
         log.info(`Manually unbanned IP: ${ip}`);
       }
       

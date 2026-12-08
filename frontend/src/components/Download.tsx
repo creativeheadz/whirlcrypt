@@ -103,7 +103,10 @@ const Download: React.FC = () => {
       ;(async () => {
         try {
           const [valid, fp] = await Promise.all([
-            verifyAttestation(id, att.pubkey, att.signature),
+            verifyAttestation(id, att.pubkey, att.signature, {
+              salt: parsed.salt,
+              keyOrWrapped: parsed.keyOrWrapped,
+            }),
             computeFingerprint(att.pubkey),
           ])
           setState(prev => ({

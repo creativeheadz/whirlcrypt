@@ -95,36 +95,31 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument, {
   customfavIcon: '/favicon.ico'
 }));
 
-// Health check endpoint
-app.get('/api/health', async (req, res) => {
+// Health check endpoint (unauthenticated: report liveness/component status
+// only — never expose DB version strings, environment, or storage internals)
+app.get('/api/health', async (_req, res) => {
   try {
     const dbHealth = await DatabaseConnection.healthCheck();
-    
-    // Check file manager health if available
-    let fileSystemHealth: any = { status: 'healthy', storage: {} };
+
+    let storageStatus: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
     if (fileManager && 'healthCheck' in fileManager) {
-      fileSystemHealth = await fileManager.healthCheck();
+      const fileSystemHealth = await fileManager.healthCheck();
+      storageStatus = fileSystemHealth.status;
     }
 
-    const isHealthy = dbHealth.status === 'healthy' && fileSystemHealth.status === 'healthy';
-    const isUsingDatabase = fileManager instanceof FileManagerV2;
+    const isHealthy = dbHealth.status === 'healthy' && storageStatus === 'healthy';
 
     res.status(isHealthy ? 200 : 503).json({
       status: isHealthy ? 'healthy' : 'degraded',
       timestamp: new Date().toISOString(),
-      version: '2.0.0',
-      database: dbHealth,
-      storage: fileSystemHealth.storage || {},
-      fileManager: isUsingDatabase ? 'FileManagerV2 (Database)' : 'FileManager (Filesystem)',
-      environment: config.nodeEnv
+      database: dbHealth.status,
+      storage: storageStatus
     });
   } catch (error) {
     log.error('Health check error:', error);
     res.status(503).json({
       status: 'unhealthy',
-      timestamp: new Date().toISOString(),
-      version: '2.0.0',
-      error: 'Health check failed'
+      timestamp: new Date().toISOString()
     });
   }
 });
@@ -206,17 +201,22 @@ cron.schedule(cleanupCron, async () => {
     const cleanedCount = await fileManager.cleanupExpiredFiles();
     log.info(`File cleanup completed: ${cleanedCount} expired files removed`);
 
-    // Also cleanup security logs and expired bans
+    // Also cleanup security logs, expired bans, and expired admin sessions
     const { AttackLogger } = await import('./services/AttackLogger');
     const { BanManager } = await import('./services/BanManager');
+    const { AdminSessionRepository } = await import('./database/models/AdminUser');
 
     const attackLogger = new AttackLogger();
     const banManager = new BanManager();
+    const sessionRepo = new AdminSessionRepository();
 
     const oldLogsCleanup = await attackLogger.cleanupOldLogs();
     const expiredBansCleanup = await banManager.cleanupExpiredBans();
+    const expiredSessionsCleanup = await sessionRepo.cleanupExpiredSessions().catch(() => 0);
 
-    log.info(`Security cleanup completed: ${oldLogsCleanup} old logs, ${expiredBansCleanup} expired bans`);
+    log.info(
+      `Security cleanup completed: ${oldLogsCleanup} old logs, ${expiredBansCleanup} expired bans, ${expiredSessionsCleanup} expired admin sessions`
+    );
 
     const sweptTemps = await sweepStaleTempFiles(resolveUploadDir());
     if (sweptTemps > 0) {
@@ -308,7 +308,7 @@ initializeApp().then((initialized) => {
 
   app.listen(port, '0.0.0.0', () => {
     log.info(`Whirlcrypt API v2.0 running on port ${port}`);
-    log.info(`Server accessible at http://0.0.0.0:${port} and http://192.168.1.100:${port}`);
+    log.info(`Server listening on http://0.0.0.0:${port}`);
     log.info(`Database: ${config.database.host}:${config.database.port}/${config.database.database}`);
     log.info(`Storage: ${config.storage.provider} (${config.storage.local?.path || 'configured'})`);
     log.info(`Default retention: ${config.retention.defaultRetentionHours} hours`);

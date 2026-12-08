@@ -14,8 +14,33 @@ const userRepo = new AdminUserRepository();
 const sessionRepo = new AdminSessionRepository();
 const auditRepo = new AdminAuditRepository();
 
-// Rate limiting for auth endpoints
-const loginRateLimit = authRateLimit(5, 15 * 60 * 1000); // 5 attempts per 15 minutes
+// Separate rate-limit buckets for password login and MFA verification so a
+// normal MFA sign-in doesn't consume two attempts from the same bucket.
+const loginRateLimit = authRateLimit(5, 15 * 60 * 1000);
+const mfaRateLimit = authRateLimit(5, 15 * 60 * 1000);
+
+// Track consumed MFA challengeIds until their 5-minute JWT TTL expires so a
+// challengeToken can never be replayed.
+const consumedMfaChallenges = new Map<string, number>();
+const MFA_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+
+function pruneConsumedChallenges(now: number): void {
+  for (const [id, expiresAt] of consumedMfaChallenges.entries()) {
+    if (expiresAt <= now) {
+      consumedMfaChallenges.delete(id);
+    }
+  }
+}
+
+export function isChallengeConsumed(challengeId: string, now: number = Date.now()): boolean {
+  pruneConsumedChallenges(now);
+  return consumedMfaChallenges.has(challengeId);
+}
+
+export function markChallengeConsumed(challengeId: string, now: number = Date.now()): void {
+  pruneConsumedChallenges(now);
+  consumedMfaChallenges.set(challengeId, now + MFA_CHALLENGE_TTL_MS);
+}
 
 /**
  * POST /api/admin/auth/login
@@ -215,7 +240,7 @@ router.post('/login', loginRateLimit, async (req: Request, res: Response) => {
  * POST /api/admin/auth/verify-mfa
  * Verify MFA token and complete authentication
  */
-router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) => {
+router.post('/verify-mfa', mfaRateLimit, async (req: Request, res: Response) => {
   try {
     const { challengeToken, mfaToken } = req.body;
 
@@ -228,15 +253,15 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
 
     // Verify challenge token
     const challenge = JWTManager.verifyMFAChallenge(challengeToken);
-    if (!challenge) {
+    if (!challenge || isChallengeConsumed(challenge.challengeId)) {
       await auditRepo.logAction({
-        username: 'unknown',
+        username: challenge?.username || 'unknown',
         action: 'MFA_VERIFICATION_ATTEMPT',
         resource: 'admin_auth',
         ipAddress: getClientIP(req),
         userAgent: req.headers['user-agent'],
         success: false,
-        errorMessage: 'Invalid challenge token'
+        errorMessage: challenge ? 'Challenge token already used' : 'Invalid challenge token'
       });
 
       return res.status(401).json({
@@ -265,9 +290,9 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
       });
     }
 
-    // Verify MFA token
-    const mfaValid = await userRepo.verifyMfaToken(user, mfaToken);
-    if (!mfaValid) {
+    // Check if user is locked
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      markChallengeConsumed(challenge.challengeId);
       await auditRepo.logAction({
         userId: user.id,
         username: user.username,
@@ -276,7 +301,41 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
         ipAddress: getClientIP(req),
         userAgent: req.headers['user-agent'],
         success: false,
-        errorMessage: 'Invalid MFA token'
+        errorMessage: 'Account locked'
+      });
+
+      return res.status(401).json({
+        error: 'Authentication failed',
+        message: 'Account is temporarily locked due to too many failed attempts'
+      });
+    }
+
+    // Verify MFA token
+    const mfaValid = await userRepo.verifyMfaToken(user, mfaToken);
+    if (!mfaValid) {
+      const newFailedAttempts = user.failedLoginAttempts + 1;
+      const lockUntil = newFailedAttempts >= 5
+        ? new Date(Date.now() + 30 * 60 * 1000)
+        : undefined;
+
+      await userRepo.updateUser(user.id, {
+        failedLoginAttempts: newFailedAttempts,
+        ...(lockUntil ? { lockedUntil: lockUntil } : {})
+      });
+      if (lockUntil) {
+        markChallengeConsumed(challenge.challengeId);
+      }
+
+      await auditRepo.logAction({
+        userId: user.id,
+        username: user.username,
+        action: 'MFA_VERIFICATION_ATTEMPT',
+        resource: 'admin_auth',
+        ipAddress: getClientIP(req),
+        userAgent: req.headers['user-agent'],
+        success: false,
+        errorMessage: 'Invalid MFA token',
+        metadata: { failedAttempts: newFailedAttempts }
       });
 
       return res.status(401).json({
@@ -284,6 +343,9 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
         message: 'Invalid MFA token'
       });
     }
+
+    // Single-use: burn the challenge so it cannot be replayed
+    markChallengeConsumed(challenge.challengeId);
 
     // Generate full session
     const sessionId = JWTManager.generateSessionId();
@@ -301,9 +363,11 @@ router.post('/verify-mfa', loginRateLimit, async (req: Request, res: Response) =
       expiresAt
     });
 
-    // Update last login
+    // Update last login and clear any failed MFA counters
     await userRepo.updateUser(user.id, {
-      lastLogin: new Date()
+      lastLogin: new Date(),
+      failedLoginAttempts: 0,
+      lockedUntil: null
     });
 
     await auditRepo.logAction({
@@ -486,16 +550,33 @@ router.get('/sessions', requireAuth, withAuth(async (req: AuthenticatedRequest, 
 }));
 
 /**
- * GET /api/admin/auth/mfa/setup
- * Get MFA setup information (QR code, backup codes)
+ * POST /api/admin/auth/mfa/setup
+ * Retrieve MFA provisioning QR code after re-confirming the account password.
+ * Never returns backup codes (which are stored hashed at rest).
  */
-router.get('/mfa/setup', requireAuth, withAuth(async (req: AuthenticatedRequest, res: Response) => {
+router.post('/mfa/setup', requireAuth, logAction('VIEW_MFA_SETUP'), withAuth(async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const { password } = req.body ?? {};
+    if (!password || typeof password !== 'string') {
+      return res.status(400).json({
+        error: 'Password confirmation required',
+        message: 'Re-enter your password to view MFA setup details'
+      });
+    }
+
     const user = await userRepo.findById(req.admin.user.userId);
     if (!user) {
       return res.status(404).json({
         error: 'User not found',
         message: 'User account no longer exists'
+      });
+    }
+
+    const passwordValid = await userRepo.verifyPassword(user, password);
+    if (!passwordValid) {
+      return res.status(401).json({
+        error: 'Authentication failed',
+        message: 'Invalid password'
       });
     }
 
@@ -513,7 +594,7 @@ router.get('/mfa/setup', requireAuth, withAuth(async (req: AuthenticatedRequest,
     return res.json({
       qrCode: qrCodeDataUrl,
       secret: user.mfaSecret,
-      backupCodes: user.mfaBackupCodes || [],
+      backupCodesRemaining: (user.mfaBackupCodes || []).length,
       otpauthUrl
     });
   } catch (error) {

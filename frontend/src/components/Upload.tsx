@@ -330,16 +330,6 @@ const UploadPage: React.FC = () => {
         response = await uploadResponse.json()
       }
 
-      let attestation: { pubkey: Uint8Array; signature: Uint8Array } | undefined
-      if (state.signingEnabled) {
-        const identity = await loadOrCreateSenderIdentity()
-        const signature = await signAttestation(identity, response.id)
-        attestation = { pubkey: identity.pubkey, signature }
-        // Update fingerprint state in case the identity was created just now.
-        const fp = await fingerprint(identity.pubkey)
-        setState(prev => ({ ...prev, myFingerprint: fp }))
-      }
-
       const shareUrl = await ClientCrypto.generateShareUrl(
         response.id,
         key,
@@ -347,7 +337,18 @@ const UploadPage: React.FC = () => {
         window.location.origin,
         {
           passphrase: state.passphraseEnabled ? state.passphrase : undefined,
-          attestation,
+          signAttestation: state.signingEnabled
+            ? async (kBytes) => {
+                const identity = await loadOrCreateSenderIdentity()
+                const signature = await signAttestation(identity, response.id, {
+                  salt,
+                  keyOrWrapped: kBytes,
+                })
+                const fp = await fingerprint(identity.pubkey)
+                setState(prev => ({ ...prev, myFingerprint: fp }))
+                return { pubkey: identity.pubkey, signature }
+              }
+            : undefined,
         },
       )
 

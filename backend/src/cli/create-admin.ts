@@ -86,7 +86,7 @@ async function createAdminUser() {
 
     console.log('Next steps:');
     console.log('1. Start the server: npm run dev');
-    console.log('2. Login at: http://192.168.1.100:3001/api/admin/auth/login');
+    console.log(`2. Login at: http://localhost:${process.env.PORT || 3001}/api/admin/auth/login`);
     console.log('3. Change the default password immediately');
     console.log('4. Use the CLI for user management: npm run admin');
     console.log('');

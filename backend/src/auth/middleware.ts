@@ -280,24 +280,43 @@ export class AuthMiddleware {
   };
 
   /**
-   * Rate limiting for authentication endpoints
+   * Rate limiting for authentication endpoints (bounded in-memory map so IP
+   * spraying cannot exhaust heap).
    */
-  static authRateLimit = (maxAttempts: number = 5, windowMs: number = 15 * 60 * 1000) => {
+  static authRateLimit = (
+    maxAttempts: number = 5,
+    windowMs: number = 15 * 60 * 1000,
+    maxEntries: number = 10_000
+  ) => {
     const attempts = new Map<string, { count: number; resetTime: number }>();
 
     return (req: Request, res: Response, next: NextFunction): void => {
       const clientIP = AuthMiddleware.getClientIP(req);
       const now = Date.now();
-      
-      // Clean up expired entries
-      for (const [ip, data] of attempts.entries()) {
-        if (now > data.resetTime) {
-          attempts.delete(ip);
+
+      // Prune expired entries when the table grows or on lookup expiry
+      const existing = attempts.get(clientIP);
+      if (existing && now > existing.resetTime) {
+        attempts.delete(clientIP);
+      }
+
+      if (attempts.size >= maxEntries && !attempts.has(clientIP)) {
+        for (const [ip, data] of attempts.entries()) {
+          if (now > data.resetTime) {
+            attempts.delete(ip);
+          }
+        }
+        // If still at capacity, evict the oldest entry
+        if (attempts.size >= maxEntries) {
+          const oldestKey = attempts.keys().next().value;
+          if (oldestKey !== undefined) {
+            attempts.delete(oldestKey);
+          }
         }
       }
 
       const clientAttempts = attempts.get(clientIP);
-      
+
       if (clientAttempts && clientAttempts.count >= maxAttempts) {
         res.status(429).json({
           error: 'Too many attempts',

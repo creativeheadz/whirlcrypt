@@ -5,11 +5,13 @@ import { BanManager } from '../src/services/BanManager';
 describe('BanManager.isIPWhitelisted', () => {
   const bans = new BanManager();
 
-  it('whitelists loopback and the configured hosts', () => {
+  it('whitelists loopback and configured extra hosts/CIDRs', () => {
     assert.equal(bans.isIPWhitelisted('127.0.0.1'), true);
     assert.equal(bans.isIPWhitelisted('::1'), true);
-    assert.equal(bans.isIPWhitelisted('192.168.1.100'), true);
-    assert.equal(bans.isIPWhitelisted('81.150.150.132'), true);
+    const withExtra = new BanManager(['203.0.113.42', '198.51.100.0/24']);
+    assert.equal(withExtra.isIPWhitelisted('203.0.113.42'), true);
+    assert.equal(withExtra.isIPWhitelisted('198.51.100.99'), true);
+    assert.equal(withExtra.isIPWhitelisted('203.0.113.43'), false);
   });
 
   it('whitelists all of 10/8, not just 10.0.0.x', () => {

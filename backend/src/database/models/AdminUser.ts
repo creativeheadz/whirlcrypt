@@ -1,8 +1,47 @@
 import { Pool } from 'pg';
 import bcrypt from 'bcrypt';
 import speakeasy from 'speakeasy';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { DatabaseConnection } from '../connection';
+
+const BACKUP_CODE_HASH_PREFIX = 'sha256:';
+
+/** Hash a single MFA backup code for at-rest storage. */
+export function hashBackupCode(code: string): string {
+  const normalized = code.trim().toUpperCase();
+  const digest = createHash('sha256').update(normalized).digest('hex');
+  return `${BACKUP_CODE_HASH_PREFIX}${digest}`;
+}
+
+/**
+ * Constant-time check of a candidate MFA backup code against stored entries.
+ * Supports both hashed (`sha256:<hex>`) and legacy plaintext codes so existing
+ * accounts are not locked out. Returns the matched index, or -1 if none match.
+ */
+export function matchBackupCodeIndex(storedCodes: string[], candidate: string): number {
+  const normalized = candidate.trim().toUpperCase();
+  if (!normalized || storedCodes.length === 0) {
+    return -1;
+  }
+  const candidateHashed = hashBackupCode(normalized);
+  const candidateHashedBuf = Buffer.from(candidateHashed, 'utf8');
+  const candidatePlainBuf = Buffer.from(normalized, 'utf8');
+
+  let matchedIndex = -1;
+  for (let i = 0; i < storedCodes.length; i++) {
+    const entry = storedCodes[i];
+    if (typeof entry !== 'string') continue;
+    const isHashed = entry.startsWith(BACKUP_CODE_HASH_PREFIX);
+    const target = isHashed ? candidateHashedBuf : candidatePlainBuf;
+    const entryBuf = Buffer.from(isHashed ? entry : entry.toUpperCase(), 'utf8');
+    if (entryBuf.length === target.length && timingSafeEqual(entryBuf, target)) {
+      if (matchedIndex === -1) {
+        matchedIndex = i;
+      }
+    }
+  }
+  return matchedIndex;
+}
 
 export interface AdminUser {
   id: string;
@@ -73,7 +112,8 @@ export class AdminUserRepository {
     const passwordHash = await bcrypt.hash(data.password, saltRounds);
     
     let mfaSecret: string | undefined;
-    let mfaBackupCodes: string[] | undefined;
+    let plaintextBackupCodes: string[] | undefined;
+    let hashedBackupCodes: string[] | undefined;
     
     if (data.mfaEnabled) {
       mfaSecret = speakeasy.generateSecret({
@@ -81,10 +121,11 @@ export class AdminUserRepository {
         issuer: 'Whirlcrypt'
       }).base32;
       
-      // Generate 10 cryptographically secure backup codes
-      mfaBackupCodes = Array.from({ length: 10 }, () =>
+      // Generate 10 cryptographically secure backup codes; store only hashes at rest.
+      plaintextBackupCodes = Array.from({ length: 10 }, () =>
         randomBytes(4).toString('hex').toUpperCase()
       );
+      hashedBackupCodes = plaintextBackupCodes.map(hashBackupCode);
     }
 
     const query = `
@@ -101,11 +142,16 @@ export class AdminUserRepository {
       passwordHash,
       mfaSecret,
       data.mfaEnabled || false,
-      mfaBackupCodes
+      hashedBackupCodes
     ];
 
     const result = await this.pool.query(query, values);
-    return this.mapRowToAdminUser(result.rows[0]);
+    const created = this.mapRowToAdminUser(result.rows[0]);
+    // Return plaintext backup codes once at creation time so the CLI can display them.
+    if (plaintextBackupCodes) {
+      created.mfaBackupCodes = plaintextBackupCodes;
+    }
+    return created;
   }
 
   async findByUsername(username: string): Promise<AdminUser | null> {
@@ -214,15 +260,17 @@ export class AdminUserRepository {
       return false;
     }
 
-    // Check if it's a backup code
-    if (user.mfaBackupCodes && user.mfaBackupCodes.includes(token.toUpperCase())) {
-      // Remove used backup code
-      const updatedCodes = user.mfaBackupCodes.filter(code => code !== token.toUpperCase());
-      await this.pool.query(
-        'UPDATE admin_users SET mfa_backup_codes = $1 WHERE id = $2',
-        [updatedCodes, user.id]
-      );
-      return true;
+    // Check if it's a backup code (constant-time, supports hashed + legacy plaintext)
+    if (user.mfaBackupCodes && user.mfaBackupCodes.length > 0) {
+      const idx = matchBackupCodeIndex(user.mfaBackupCodes, token);
+      if (idx !== -1) {
+        const updatedCodes = user.mfaBackupCodes.filter((_, i) => i !== idx);
+        await this.pool.query(
+          'UPDATE admin_users SET mfa_backup_codes = $1 WHERE id = $2',
+          [updatedCodes, user.id]
+        );
+        return true;
+      }
     }
 
     // Verify TOTP token

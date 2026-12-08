@@ -508,6 +508,7 @@ export class ClientCrypto {
     options?: {
       passphrase?: string
       attestation?: { pubkey: Uint8Array; signature: Uint8Array }
+      signAttestation?: (kBytes: Uint8Array) => Promise<{ pubkey: Uint8Array; signature: Uint8Array }>
     },
   ): Promise<string> {
     let kBytes = key
@@ -517,9 +518,12 @@ export class ClientCrypto {
       kBytes = wrapped
       extra += `&ps=${this.toBase64Url(passphraseSalt)}`
     }
-    if (options?.attestation) {
-      extra += `&pk=${this.toBase64Url(options.attestation.pubkey)}`
-      extra += `&sig=${this.toBase64Url(options.attestation.signature)}`
+    const attestation = options?.signAttestation
+      ? await options.signAttestation(kBytes)
+      : options?.attestation
+    if (attestation) {
+      extra += `&pk=${this.toBase64Url(attestation.pubkey)}`
+      extra += `&sig=${this.toBase64Url(attestation.signature)}`
     }
     const k = this.toBase64Url(kBytes)
     const s = this.toBase64Url(salt)

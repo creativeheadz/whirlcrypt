@@ -18,3 +18,12 @@ export function getFileManager(): FileManagerV2 | FileManager {
 export function isUsingDatabase(): boolean {
   return fileManagerInstance instanceof FileManagerV2;
 }
+
+/**
+ * True when the server explicitly booted into no-database filesystem fallback
+ * mode. Distinct from `!isUsingDatabase()` so unit tests (where setFileManager
+ * has not been called) can still exercise DB-backed services with mocked pools.
+ */
+export function isFilesystemFallback(): boolean {
+  return fileManagerInstance !== null && !(fileManagerInstance instanceof FileManagerV2);
+}

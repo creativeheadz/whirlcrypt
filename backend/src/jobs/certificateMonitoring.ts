@@ -34,7 +34,6 @@ export class CertificateMonitoringJob {
     cron.schedule(schedule, async () => {
       await this.runMonitoring();
     }, {
-      scheduled: true,
       timezone: 'UTC'
     });
 
