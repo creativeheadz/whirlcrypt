@@ -22,23 +22,6 @@ services:
     networks:
       - whirlcrypt
 
-  # Redis for caching and sessions
-  # Port intentionally NOT published: reach it via `docker compose exec redis`.
-  redis:
-    image: redis:7-alpine
-    container_name: whirlcrypt-redis
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-    networks:
-      - whirlcrypt
-
   # Whirlcrypt Application
   whirlcrypt:
     build:
@@ -70,12 +53,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:-whirlcrypt-jwt-secret-change-in-production}
       JWT_EXPIRES_IN: 24h
       METADATA_ENCRYPTION_KEY: ${METADATA_ENCRYPTION_KEY:-whirlcrypt-metadata-master-key-change-in-production-32-bytes!!}
-      
-      # Redis Configuration (optional)
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ""
-      
+
       # Storage Configuration
       STORAGE_PROVIDER: local
       UPLOAD_DIR: /app/uploads
@@ -98,8 +76,6 @@ services:
       - "3001:3001"
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/app/healthcheck.sh"]
@@ -129,8 +105,6 @@ services:
 
 volumes:
   postgres_data:
-    driver: local
-  redis_data:
     driver: local
   uploads_data:
     driver: local

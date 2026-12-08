@@ -547,7 +547,7 @@ const Download: React.FC = () => {
             <ul className="text-ink-soft space-y-1" style={{ fontSize: 13, listStyle: 'none', paddingLeft: 0 }}>
               <li>· The file expired or was deleted (or burned after a previous download).</li>
               <li>· The link is corrupt or shortened past its fragment.</li>
-              <li>· The link is from before today's wire-format upgrade — please re-share.</li>
+              <li>· The link uses an older wire format — please ask the sender to re-share.</li>
               <li>· The encryption key is missing or wrong.</li>
             </ul>
           </div>

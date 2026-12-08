@@ -21,7 +21,6 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY backend/package.json ./backend/
 COPY frontend/package.json ./frontend/
-COPY shared/package.json ./shared/
 
 # Install all dependencies (builders need devDependencies)
 RUN npm ci
@@ -59,7 +58,6 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY backend/package.json ./backend/
 COPY frontend/package.json ./frontend/
-COPY shared/package.json ./shared/
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy built backend

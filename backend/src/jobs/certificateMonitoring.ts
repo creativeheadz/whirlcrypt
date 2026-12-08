@@ -1,6 +1,5 @@
-import cron from 'node-cron';
+import cron, { ScheduledTask } from 'node-cron';
 import { CertificateTransparencyMonitor } from '../services/CertificateTransparencyMonitor';
-import { config } from '../config/config';
 
 import { createLogger } from '../utils/logger';
 
@@ -15,6 +14,8 @@ export class CertificateMonitoringJob {
   private monitor: CertificateTransparencyMonitor;
   private isRunning: boolean = false;
   private lastRun?: Date;
+  private scheduledTask: ScheduledTask | null = null;
+  private initialTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     // Initialize with domains from environment or config
@@ -31,18 +32,34 @@ export class CertificateMonitoringJob {
     // Run every 6 hours (adjust based on your security requirements)
     const schedule = process.env.CT_MONITOR_SCHEDULE || '0 */6 * * *';
     
-    cron.schedule(schedule, async () => {
+    this.scheduledTask = cron.schedule(schedule, async () => {
       await this.runMonitoring();
     }, {
       timezone: 'UTC'
     });
 
     // Run initial check after 1 minute
-    setTimeout(() => {
+    this.initialTimer = setTimeout(() => {
+      this.initialTimer = null;
       this.runMonitoring();
     }, 60000);
+    this.initialTimer.unref?.();
 
     log.info(`Certificate monitoring job scheduled: ${schedule}`);
+  }
+
+  /**
+   * Stop scheduled monitoring and cancel any pending startup check
+   */
+  stop(): void {
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer);
+      this.initialTimer = null;
+    }
+    if (this.scheduledTask) {
+      this.scheduledTask.stop();
+      this.scheduledTask = null;
+    }
   }
 
   /**

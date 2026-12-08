@@ -1,8 +1,9 @@
 // Must be the first import: loads .env before any module reads process.env.
 import 'dotenv/config';
 import express from 'express';
+import { Server } from 'http';
 import cors from 'cors';
-import cron from 'node-cron';
+import cron, { ScheduledTask } from 'node-cron';
 import swaggerUi from 'swagger-ui-express';
 import { parse as parseYaml } from 'yaml';
 import { readFileSync } from 'fs';
@@ -46,6 +47,9 @@ function resolveUploadDir(): string {
 
 const app = express();
 let fileManager: FileManagerV2 | FileManager;
+let httpServer: Server | null = null;
+let cleanupTask: ScheduledTask | null = null;
+let shuttingDown = false;
 
 // Trust proxy hops from loopback and private networks (local nginx, docker
 // bridge). req.ip is then the real client IP everywhere, including behind
@@ -135,6 +139,13 @@ app.use('/api/security', securityRouter); // Now only /api/security/csp-report; 
 // Serve static frontend files in production
 if (config.nodeEnv === 'production') {
   const frontendPath = join(__dirname, '../../frontend/dist');
+  const indexPath = join(frontendPath, 'index.html');
+  let cachedIndexHtml: string | null = null;
+  try {
+    cachedIndexHtml = readFileSync(indexPath, 'utf8');
+  } catch (error) {
+    log.warn('Could not preload frontend/dist/index.html at boot:', (error as Error).message);
+  }
 
   // Serve index.html for all non-API routes (SPA routing) with CSP nonce injection
   // NOTE: Express 5 (path-to-regexp v8) spells the wildcard /{*splat}; bare '*' throws at boot.
@@ -144,11 +155,11 @@ if (config.nodeEnv === 'production') {
       return res.status(404).json({ error: 'Not found' });
     }
 
-    // Inject CSP nonce into HTML and remove conflicting CSP meta tag
-    const indexPath = join(frontendPath, 'index.html');
-
     try {
-      let html = readFileSync(indexPath, 'utf8');
+      let html = cachedIndexHtml ?? readFileSync(indexPath, 'utf8');
+      if (cachedIndexHtml === null) {
+        cachedIndexHtml = html;
+      }
       const nonce = res.locals.cspNonce;
 
       if (nonce) {
@@ -189,43 +200,45 @@ app.use((err: Error, req: express.Request, res: express.Response, next: express.
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// Cleanup cron job - runs every hour by default
-let cleanupCron = buildCleanupCron(config.retention.cleanupIntervalMinutes);
-if (!cron.validate(cleanupCron)) {
-  log.warn(`Invalid cleanup schedule "${cleanupCron}", falling back to hourly`);
-  cleanupCron = '0 * * * *';
-}
-log.info(`File cleanup scheduled: ${cleanupCron}`);
-cron.schedule(cleanupCron, async () => {
-  try {
-    const cleanedCount = await fileManager.cleanupExpiredFiles();
-    log.info(`File cleanup completed: ${cleanedCount} expired files removed`);
-
-    // Also cleanup security logs, expired bans, and expired admin sessions
-    const { AttackLogger } = await import('./services/AttackLogger');
-    const { BanManager } = await import('./services/BanManager');
-    const { AdminSessionRepository } = await import('./database/models/AdminUser');
-
-    const attackLogger = new AttackLogger();
-    const banManager = new BanManager();
-    const sessionRepo = new AdminSessionRepository();
-
-    const oldLogsCleanup = await attackLogger.cleanupOldLogs();
-    const expiredBansCleanup = await banManager.cleanupExpiredBans();
-    const expiredSessionsCleanup = await sessionRepo.cleanupExpiredSessions().catch(() => 0);
-
-    log.info(
-      `Security cleanup completed: ${oldLogsCleanup} old logs, ${expiredBansCleanup} expired bans, ${expiredSessionsCleanup} expired admin sessions`
-    );
-
-    const sweptTemps = await sweepStaleTempFiles(resolveUploadDir());
-    if (sweptTemps > 0) {
-      log.info(`Temp cleanup completed: ${sweptTemps} abandoned upload temps removed`);
-    }
-  } catch (error) {
-    log.error('Cleanup error:', error);
+// Schedule cleanup cron job (started after initializeApp so fileManager is ready)
+function startCleanupJob(): void {
+  let cleanupCron = buildCleanupCron(config.retention.cleanupIntervalMinutes);
+  if (!cron.validate(cleanupCron)) {
+    log.warn(`Invalid cleanup schedule "${cleanupCron}", falling back to hourly`);
+    cleanupCron = '0 * * * *';
   }
-});
+  log.info(`File cleanup scheduled: ${cleanupCron}`);
+  cleanupTask = cron.schedule(cleanupCron, async () => {
+    try {
+      const cleanedCount = await fileManager.cleanupExpiredFiles();
+      log.info(`File cleanup completed: ${cleanedCount} expired files removed`);
+
+      // Also cleanup security logs, expired bans, and expired admin sessions
+      const { AttackLogger } = await import('./services/AttackLogger');
+      const { BanManager } = await import('./services/BanManager');
+      const { AdminSessionRepository } = await import('./database/models/AdminUser');
+
+      const attackLogger = new AttackLogger();
+      const banManager = new BanManager();
+      const sessionRepo = new AdminSessionRepository();
+
+      const oldLogsCleanup = await attackLogger.cleanupOldLogs();
+      const expiredBansCleanup = await banManager.cleanupExpiredBans();
+      const expiredSessionsCleanup = await sessionRepo.cleanupExpiredSessions().catch(() => 0);
+
+      log.info(
+        `Security cleanup completed: ${oldLogsCleanup} old logs, ${expiredBansCleanup} expired bans, ${expiredSessionsCleanup} expired admin sessions`
+      );
+
+      const sweptTemps = await sweepStaleTempFiles(resolveUploadDir());
+      if (sweptTemps > 0) {
+        log.info(`Temp cleanup completed: ${sweptTemps} abandoned upload temps removed`);
+      }
+    } catch (error) {
+      log.error('Cleanup error:', error);
+    }
+  });
+}
 
 // Initialize application
 async function initializeApp() {
@@ -276,21 +289,40 @@ async function initializeApp() {
 
 // Graceful shutdown
 const gracefulShutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log.info('Shutting down gracefully...');
-  
+
   try {
+    // Stop background jobs first
+    if (cleanupTask) {
+      cleanupTask.stop();
+      cleanupTask = null;
+    }
+    certificateMonitoringJob.stop();
+
+    // Stop accepting new HTTP connections and drain in-flight requests (capped at 10s)
+    if (httpServer) {
+      const server = httpServer;
+      httpServer = null;
+      await Promise.race([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000).unref()),
+      ]);
+    }
+
     // Cleanup file manager if it has a cleanup method
     if (fileManager && 'cleanup' in fileManager) {
       await fileManager.cleanup();
     }
-    
+
     // Close database connection
     await DatabaseConnection.close();
     log.info('Cleanup completed');
   } catch (error) {
     log.error('Error during cleanup:', error);
   }
-  
+
   process.exit(0);
 };
 
@@ -306,7 +338,9 @@ initializeApp().then((initialized) => {
     process.exit(1);
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  startCleanupJob();
+
+  httpServer = app.listen(port, '0.0.0.0', () => {
     log.info(`Whirlcrypt API v2.0 running on port ${port}`);
     log.info(`Server listening on http://0.0.0.0:${port}`);
     log.info(`Database: ${config.database.host}:${config.database.port}/${config.database.database}`);

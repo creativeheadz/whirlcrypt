@@ -37,12 +37,15 @@ export default defineConfig({
       '127.0.0.1',
       ...(process.env.VITE_ALLOWED_HOSTS?.split(',').map(h => h.trim()).filter(Boolean) ?? []),
     ],
-    hmr: {
-      port: 5173,
-      // For reverse proxy setup, let the client determine the WebSocket URL
-      clientPort: 443,
-      host: 'whirlcrypt.co.uk'
-    },
+    ...(process.env.VITE_HMR_HOST
+      ? {
+          hmr: {
+            port: 5173,
+            clientPort: Number(process.env.VITE_HMR_CLIENT_PORT || 443),
+            host: process.env.VITE_HMR_HOST,
+          },
+        }
+      : {}),
     proxy: {
       '/api': {
         target: 'http://localhost:3001',

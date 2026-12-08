@@ -297,16 +297,21 @@ export class ClientCrypto {
         }
       }
 
-      // Process complete records.
+      // Process complete records using an advancing offset and slice once per
+      // network chunk to avoid O(n^2) buffer copying on large chunks.
       if (headerParsed && cryptoKey && nonceBase) {
-        while (!sawTerminal && buffer.length >= rs) {
-          const enc = buffer.slice(0, rs)
+        let consumed = 0
+        while (!sawTerminal && buffer.length - consumed >= rs) {
+          const enc = buffer.subarray(consumed, consumed + rs)
           const { data, isLast } = await decryptRecord(enc)
           totalDecrypted += data.length
           await sink.onChunk(data)
-          buffer = buffer.slice(rs)
+          consumed += rs
           if (isLast) sawTerminal = true
           if (onProgress) onProgress(totalDownloaded, totalDecrypted)
+        }
+        if (consumed > 0) {
+          buffer = buffer.slice(consumed)
         }
         // Fail fast on anything after the terminal record instead of
         // buffering it until end-of-stream: post-terminal bytes are never
